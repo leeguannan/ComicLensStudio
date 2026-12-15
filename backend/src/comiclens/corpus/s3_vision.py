@@ -502,6 +502,7 @@ async def extract_episode_vision(
     batch_size: int | None = None,
     prompt_path: str | Path | None = None,
     write_cache: bool = True,
+    stats_out: VisionStats | None = None,
 ) -> EpisodeVisionManifest:
     """Extract vision records for every valid panel of an episode.
 
@@ -675,4 +676,10 @@ async def extract_episode_vision(
     write_json_atomic(
         vision_dir / VISION_MANIFEST_FILENAME, manifest.model_dump(mode="json")
     )
+    if stats_out is not None:
+        stats_out.cache_hits = stats.cache_hits
+        stats_out.cache_misses = stats.cache_misses
+        stats_out.vlm_calls = stats.vlm_calls
+        stats_out.skipped_invalid = stats.skipped_invalid
+        stats_out.panels = stats.panels
     return manifest
