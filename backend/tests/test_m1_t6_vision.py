@@ -19,6 +19,7 @@ from comiclens.corpus.s3_vision import (
     extract_episode_vision,
     prompt_version,
     slice_tall_panel,
+    VisionStats,
 )
 from comiclens.core.schemas import (
     CharacterRegistry,
@@ -319,3 +320,140 @@ def test_cache_is_content_hash_and_prompt_version_scoped(tmp_path: Path) -> None
     path_version = cache_path_for(root, sha_a, vision_model="qwen3.7-plus", prompt_version_value="v2")
     assert len({path_a, path_b, path_model, path_version}) == 4
     assert path_a.parent == root / "_global_cache" / "vision"
+
+
+def _write_batch_episode_with_tall_panel(series_root: Path) -> None:
+    """Write one episode: two normal panels + one 800x3600 tall panel."""
+    episode_dir = series_root / "corpus" / "episodes" / "ep_001"
+    panels_dir = episode_dir / "02_panels"
+    panels_dir.mkdir(parents=True, exist_ok=True)
+    normal_a = _panel_image(height=600, radius=100, color=(10, 10, 10))
+    normal_b = _panel_image(height=600, radius=90, color=(60, 60, 60))
+    tall = np.full((3600, 800, 3), 255, dtype=np.uint8)
+    cv2.rectangle(tall, (70, 100), (700, 3400), (0, 0, 0), 14)
+    _write_png(panels_dir / "p_001.png", normal_a)
+    _write_png(panels_dir / "p_002.png", tall)
+    _write_png(panels_dir / "p_003.png", normal_b)
+    panels = [
+        {
+            "panel_key": "ep001:p_001",
+            "episode_no": 1,
+            "panel_index": 1,
+            "image_relpath": "corpus/episodes/ep_001/02_panels/p_001.png",
+            "width": 450,
+            "height": 600,
+            "content_sha256": "1" * 64,
+        },
+        {
+            "panel_key": "ep001:p_002",
+            "episode_no": 1,
+            "panel_index": 2,
+            "image_relpath": "corpus/episodes/ep_001/02_panels/p_002.png",
+            "width": 800,
+            "height": 3600,
+            "content_sha256": "2" * 64,
+        },
+        {
+            "panel_key": "ep001:p_003",
+            "episode_no": 1,
+            "panel_index": 3,
+            "image_relpath": "corpus/episodes/ep_001/02_panels/p_003.png",
+            "width": 450,
+            "height": 600,
+            "content_sha256": "3" * 64,
+        },
+    ]
+    manifest = {
+        "schema_version": "1.0",
+        "series_id": "s1",
+        "episode_no": 1,
+        "total_panels": 3,
+        "valid_panel_count": 3,
+        "panels": panels,
+    }
+    (panels_dir / "panels.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+
+class DroppingBatchFake(FakeBailian):
+    """Fake VLM whose multi-panel response intentionally omits one panel key."""
+
+    def __init__(self, *, drop_key: str) -> None:
+        super().__init__()
+        self.drop_key = drop_key
+        self.requested_keys: list[list[str]] = []
+
+    async def chat(self, messages: list[ChatMessage], *, model: str, **kwargs: Any) -> LLMResponse:
+        parts = messages[0].content if isinstance(messages[0].content, list) else []
+        labels: list[str] = []
+        for part in parts:
+            if part.type == "text" and part.text.startswith("【待抽取面板"):
+                labels.append(part.text.split("：", 1)[1].rstrip("】"))
+        self.requested_keys.append(labels)
+        if len(labels) > 1 and self.drop_key in labels:
+            self.calls.append({"model": model, "kwargs": kwargs, "messages": messages})
+            kept = [key for key in labels if key != self.drop_key]
+            panels = [self._payload(key, color_offset=len(self.calls)) for key in kept]
+            return LLMResponse(
+                content=json.dumps({"panels": panels}, ensure_ascii=False),
+                model=model,
+            )
+        return await super().chat(messages, model=model, **kwargs)
+
+
+def test_batch_mode_slices_tall_panel_passes_characters_and_counts_all_calls(
+    tmp_path: Path,
+) -> None:
+    series_root = tmp_path / "series"
+    _write_batch_episode_with_tall_panel(series_root)
+    registry = CharacterRegistry(
+        series_id="s1",
+        characters=[
+            CharacterVoiceEntry(
+                character_id="c1",
+                canonical_name="林夏",
+                gender="female",
+                visual_notes="黑色短发，穿红风衣",
+                voice_id="v1",
+            )
+        ],
+    )
+    client = DroppingBatchFake(drop_key="ep001:p_003")
+    stats = VisionStats()
+    manifest = _run(
+        extract_episode_vision(
+            client,
+            series_root=series_root,
+            series_id="s1",
+            episode_no=1,
+            characters=registry,
+            batch_size=4,
+            stats_out=stats,
+        )
+    )
+
+    tall_tiles = slice_tall_panel(
+        series_root / "corpus" / "episodes" / "ep_001" / "02_panels" / "p_002.png"
+    )
+    assert len(tall_tiles) >= 2
+
+    # Tall panel went through per-tile calls, never a packed multi-panel request.
+    tall_requests = [keys for keys in client.requested_keys if "ep001:p_002" in keys]
+    assert len(tall_requests) == len(tall_tiles)
+    assert all(len(keys) == 1 for keys in tall_requests)
+
+    # Characters hints reached tall-panel slice prompts and the fallback call.
+    fallback_requests = [keys for keys in client.requested_keys if keys == ["ep001:p_003"]]
+    assert len(fallback_requests) == 1
+    for call in client.calls:
+        prompt = call["messages"][0].content[0].text
+        assert "林夏" in prompt and "黑色短发" in prompt
+
+    # The dropped panel fell back to a single-panel call; every call is counted.
+    assert stats.vlm_calls == len(client.calls)
+    assert stats.vlm_calls == len(tall_tiles) + 1 + 1
+    assert {record.panel_key for record in manifest.panels} == {
+        "ep001:p_001",
+        "ep001:p_002",
+        "ep001:p_003",
+    }
+    assert str(tmp_path) not in manifest.model_dump_json()

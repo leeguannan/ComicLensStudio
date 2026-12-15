@@ -431,6 +431,7 @@ async def _extract_panel(
     episode_no: int,
     vision_model: str,
     prompt_version_value: str,
+    characters_block: str = "（无参考名单）",
 ) -> tuple[PanelVisionRecord, int]:
     tiles = slice_tall_panel(image_path)
     if tiles:
@@ -442,6 +443,7 @@ async def _extract_panel(
                 series_title=series_title,
                 episode_no=episode_no,
                 panels=[(panel, image_path, tile)],
+                characters_block=characters_block,
             )
             response = await client.chat(
                 messages,
@@ -468,6 +470,7 @@ async def _extract_panel(
         series_title=series_title,
         episode_no=episode_no,
         panels=[(panel, image_path, None)],
+        characters_block=characters_block,
     )
     response = await client.chat(
         messages,
@@ -547,8 +550,45 @@ async def extract_episode_vision(
 
     stats.cache_misses = len(misses)
     size = max(1, int(batch_size or DEFAULT_BATCH_SIZE))
-    for offset in range(0, len(misses), size):
-        group = misses[offset : offset + size]
+    character_block = _characters_block(characters)
+    tall_misses: list[PanelRecord] = []
+    normal_misses: list[PanelRecord] = []
+    for panel in misses:
+        if slice_tall_panel(root / panel.image_relpath):
+            tall_misses.append(panel)
+        else:
+            normal_misses.append(panel)
+
+    # Tall panels must never be squeezed into a multi-panel batch: each tall
+    # panel is sliced into overlapping tiles and extracted one panel at a time.
+    for panel in tall_misses:
+        image_path = root / panel.image_relpath
+        record, calls = await _extract_panel(
+            client,
+            panel=panel,
+            image_path=image_path,
+            template=template,
+            series_title=series_title,
+            episode_no=episode_no,
+            vision_model=vision_model,
+            prompt_version_value=version,
+            characters_block=character_block,
+        )
+        stats.vlm_calls += calls
+        if write_cache:
+            _write_cache(
+                cache_path_for(
+                    root,
+                    panel.content_sha256,
+                    vision_model=vision_model,
+                    prompt_version_value=version,
+                ),
+                record,
+            )
+        records.append(record)
+
+    for offset in range(0, len(normal_misses), size):
+        group = normal_misses[offset : offset + size]
         if len(group) == 1:
             panel = group[0]
             image_path = root / panel.image_relpath
@@ -561,6 +601,7 @@ async def extract_episode_vision(
                 episode_no=episode_no,
                 vision_model=vision_model,
                 prompt_version_value=version,
+                characters_block=character_block,
             )
             stats.vlm_calls += calls
             if write_cache:
@@ -586,7 +627,7 @@ async def extract_episode_vision(
             series_title=series_title,
             episode_no=episode_no,
             panels=entries,
-            characters_block=_characters_block(characters),
+            characters_block=character_block,
         )
         response = await client.chat(
             messages,
@@ -646,9 +687,9 @@ async def extract_episode_vision(
                 episode_no=episode_no,
                 vision_model=vision_model,
                 prompt_version_value=version,
+                characters_block=character_block,
             )
-            if calls > 1:
-                stats.vlm_calls += calls - 1
+            stats.vlm_calls += calls
             if write_cache:
                 _write_cache(
                     cache_path_for(
