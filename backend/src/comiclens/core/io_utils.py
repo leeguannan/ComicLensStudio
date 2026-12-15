@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-__all__ = ["write_text_atomic", "write_json_atomic"]
+__all__ = ["write_text_atomic", "write_json_atomic", "write_bytes_atomic"]
 
 
 def _temp_path_for(target: Path) -> Path:
@@ -54,3 +54,23 @@ def write_json_atomic(
     if newline:
         text += "\n"
     return write_text_atomic(path, text)
+
+
+def write_bytes_atomic(path: Path | str, content: bytes) -> Path:
+    """Write raw bytes (e.g. WAV audio) to ``path`` atomically."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = _temp_path_for(target)
+    try:
+        with open(tmp_path, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
