@@ -279,11 +279,8 @@ def _setup_project(
 
     render_project_visual_cards(root, project_id)
     script = load_script(root, project_id)
-    # 卡片回填 rendered_card_relpath 后刷新脚本内容指纹（CLI 编排同样显式刷新）。
-    refreshed = compute_script_content_hash(script)
-    if script.script_content_hash != refreshed:
-        script = script.model_copy(update={"script_content_hash": refreshed})
-        save_script(root, project_id, script)
+    # 回填 rendered_card_relpath 不改变 script_content_hash（派生字段不参与指纹）。
+    assert compute_script_content_hash(script) == script.script_content_hash
     manifest = FakeManifest(payload, root)
 
     # 合成 BGM 与音效资产（真实可播放 WAV）

@@ -224,12 +224,29 @@ def load_compliance_report(series_root: str | Path, project_id: str) -> Complian
 
 
 def compute_script_content_hash(script: ProjectScript) -> str:
-    """SHA-256 (lowercase hex) over the canonical JSON of the script content."""
+    """SHA-256 (lowercase hex) over the canonical JSON of the script content.
+
+    ``visual.rendered_card_relpath`` is a *derived* field backfilled by the
+    M3 visual-card pre-render step (its filename embeds a content hash of the
+    copy it was rendered from).  Per the M3-T1 spec, backfilling that path
+    must NOT change ``script_content_hash`` — otherwise every render would
+    invalidate the compliance report and any audited manual override.  The
+    field is therefore excluded from the fingerprint payload; the copy it
+    derives from (``card_headline`` / ``card_subtext`` / ``panel_keys`` /
+    ``annotation_bbox`` / ``compare_labels``) is still covered.
+    """
+    beats: list[dict[str, Any]] = []
+    for beat in script.beats:
+        data = beat.model_dump(mode="json")
+        visual = data.get("visual")
+        if isinstance(visual, dict):
+            visual.pop("rendered_card_relpath", None)
+        beats.append(data)
     payload = {
         "project_id": script.project_id,
         "mode": script.mode,
         "selected_title": script.selected_title,
-        "beats": [beat.model_dump(mode="json") for beat in script.beats],
+        "beats": beats,
     }
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

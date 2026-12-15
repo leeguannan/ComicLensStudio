@@ -28,7 +28,9 @@ from .corpus.s0_catalog import (
 )
 from .providers.llm_bailian import BailianClient
 from .studio.compliance import (
+    ComplianceBlockedError,
     ComplianceGuard,
+    StaleComplianceReportError,
     apply_manual_override,
     format_compliance_dashboard,
 )
@@ -36,16 +38,21 @@ from .studio.planner import approve_editorial_plan, generate_editorial_plan
 from .studio.project_store import (
     compute_script_content_hash,
     init_project,
+    load_compliance_report,
     load_project,
     load_script,
     save_compliance_report,
     save_script,
 )
 from .studio.scriptwriter import PlanNotApprovedError, generate_script
+from .studio.renderer import render_project, render_config
+from .studio.timeline_builder import build_timeline
+from .studio.tts_engine import synthesize_project_tts
+from .studio.visual_cards import render_project_visual_cards
 
 __all__ = ["build_parser", "main"]
 
-PLACEHOLDER_COMMANDS = ("render", "serve")
+PLACEHOLDER_COMMANDS = ("serve",)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -97,6 +104,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--project", required=True, help="项目 ID")
     p_audit.add_argument("--override-reason", default=None, help="红灯时的人工强制放行理由（>= 6 字）")
     p_audit.add_argument("--workspace", default=None, help="工作区目录")
+
+    p_render = sub.add_parser("render", help="阶段三：预渲染视觉卡 → 配音 → 时间轴 → 原生 FFmpeg 成片")
+    p_render.add_argument("--series", required=True)
+    p_render.add_argument("--project", required=True)
+    gate = p_render.add_mutually_exclusive_group(required=True)
+    gate.add_argument("--draft", action="store_true", help="快审草稿 960x540@15fps（允许合规红灯）")
+    gate.add_argument("--final", action="store_true", help="终版 1920x1080@30fps（必须通过合规门禁）")
+    p_render.add_argument("--bgm-analysis", default=None, help="analysis_dry 声场 BGM 文件")
+    p_render.add_argument("--bgm-drama", default=None, help="drama_clip 声场 BGM 文件")
+    p_render.add_argument("--workspace", default=None, help="工作区目录")
 
     for name in PLACEHOLDER_COMMANDS:
         sub.add_parser(name, help=f"{name}（后续里程碑实现）")
@@ -178,6 +195,7 @@ async def _cmd_ingest(
     *,
     llm_client: Any | None = None,
     http_client: Any | None = None,
+    tts_client: Any | None = None,
 ) -> int:
     try:
         series_id = _safe_series_id(args.series)
@@ -436,11 +454,111 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 1
 
 
+def _normalize_bgm_arg(value: str | None, series_root: Path, key: str) -> str | None:
+    """把 CLI 传入的 BGM 路径归一为相对 series_root 的相对路径。
+
+    允许用户传本机绝对路径或相对路径；落盘前统一复制进
+    ``series_root/_global_cache/bgm/`` 并转为相对路径，保证磁盘 JSON 零绝对路径。
+    """
+    if not value:
+        return None
+    import shutil
+
+    raw = Path(value).expanduser()
+    if not raw.is_absolute():
+        candidate = series_root / raw
+        if candidate.is_file():
+            return raw.as_posix()
+        raw = candidate.expanduser()
+    if not raw.is_file():
+        raise FileNotFoundError(f"找不到 BGM 文件：{value}")
+    try:
+        rel = raw.resolve().relative_to(series_root.resolve())
+        return rel.as_posix()
+    except ValueError:
+        pass
+    target_dir = series_root / "_global_cache" / "bgm"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    suffix = raw.suffix or ".wav"
+    target = target_dir / f"{key}{suffix}"
+    if not target.is_file() or target.stat().st_size != raw.stat().st_size:
+        shutil.copyfile(raw, target)
+    return target.relative_to(series_root).as_posix()
+
+
+async def _cmd_render(args: argparse.Namespace, *, tts_client: Any | None = None) -> int:
+    try:
+        series_root = _series_root_for(args)
+        project = load_project(series_root, args.project)
+        draft = bool(args.draft)
+
+        # 1) 视觉卡预渲染（rendered_card_relpath 为派生字段，不改变内容指纹）
+        render_project_visual_cards(series_root, args.project)
+
+        # 2) 全局缓存多音色 TTS（含真实时长合规复算）
+        manifest = await synthesize_project_tts(
+            series_root, args.project, client=tts_client
+        )
+
+        # 3) 时间轴与双声场 BGM/SFX 规划
+        bgm_config: dict[str, str] = {}
+        analysis = _normalize_bgm_arg(args.bgm_analysis, series_root, "analysis")
+        drama = _normalize_bgm_arg(args.bgm_drama, series_root, "drama")
+        if analysis:
+            bgm_config["analysis_dry"] = analysis
+        if drama:
+            bgm_config["drama_clip"] = drama
+        timeline = build_timeline(
+            series_root, args.project, manifest, bgm_config=bgm_config or None
+        )
+
+        # 4) 原生 FFmpeg 渲染（终版在此内部强校验合规门禁）
+        cfg = render_config(draft)
+        result = render_project(series_root, args.project, draft=draft)
+
+        report = load_compliance_report(series_root, args.project)
+        tts_total = manifest.cache_hits + manifest.cache_misses
+        tts_hit_rate = (manifest.cache_hits / tts_total) if tts_total else 0.0
+        seg_hit_rate = result.segment_cache_hit_rate
+
+        print("=== ComicLens 渲染完成 ===")
+        print(f"模式：{cfg.mode}（{cfg.width}x{cfg.height}@{cfg.fps}fps）")
+        print(f"项目：{project.project_id}  系列：{project.series_id}")
+        print(f"输出文件：{result.output_relpath}")
+        print(f"成片时长：{timeline.total_duration_ms / 1000:.2f}s（{timeline.total_duration_ms} ms）")
+        print(
+            f"TTS 缓存命中率：{tts_hit_rate * 100:.1f}% "
+            f"（hits={manifest.cache_hits} misses={manifest.cache_misses}）"
+        )
+        print(
+            f"渲染段缓存命中率：{seg_hit_rate * 100:.1f}% "
+            f"（hits={result.segment_cache_hits} misses={result.segment_cache_misses}）"
+        )
+        compliance_state = "绿灯通过" if report.all_passed else (
+            "红灯·人工放行" if report.manual_override else "红灯阻断"
+        )
+        print(f"合规状态：{compliance_state}（duration_source={report.duration_source}）")
+        if report.manual_override and report.override_reason:
+            print(f"人工放行理由：{report.override_reason}")
+        return 0
+    except ComplianceBlockedError as exc:
+        print(f"comiclens render 合规阻断：{exc}", file=sys.stderr)
+        print("红灯剧本仅允许 --draft 快审；请先修正剧本或执行 comiclens audit --override-reason 放行。", file=sys.stderr)
+        return 1
+    except StaleComplianceReportError as exc:
+        print(f"comiclens render 合规阻断：{exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"comiclens render 失败：{exc}", file=sys.stderr)
+        return 1
+
+
 def main(
     argv: "Sequence[str] | None" = None,
     *,
     llm_client: Any | None = None,
     http_client: Any | None = None,
+    tts_client: Any | None = None,
 ) -> int:
     parser = build_parser()
     args, _unknown = parser.parse_known_args(argv)
@@ -467,6 +585,8 @@ def main(
         return asyncio.run(_cmd_script(args, llm_client=llm_client))
     if args.command == "audit":
         return _cmd_audit(args)
+    if args.command == "render":
+        return asyncio.run(_cmd_render(args, tts_client=tts_client))
     parser.print_help()
     return 2
 

@@ -218,7 +218,7 @@ def test_five_episode_e2e_ingest_resolve_and_zero_call_rerun(tmp_path: Path, cap
     assert "VLM 缓存命中 10" in second_out
 
 
-@pytest.mark.parametrize("name", ["render", "serve"])
+@pytest.mark.parametrize("name", ["serve"])
 def test_placeholder_commands_exit_nonzero(name: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main([name]) != 0
     captured = capsys.readouterr()
@@ -234,6 +234,8 @@ def test_placeholder_commands_parsed_by_build_parser() -> None:
             argv = [name, "--series", "s", "--source", "/tmp/x"]
         elif name in ("plan", "script"):
             argv = [name, "--series", "s", "--project", "p1"]
+        elif name == "render":
+            argv = [name, "--series", "s", "--project", "p1", "--draft"]
         else:
             argv = [name, "--series", "s", "--panel", "ep001:p_001"]
         assert parser.parse_args(argv).command == name

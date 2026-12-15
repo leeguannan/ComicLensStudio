@@ -371,13 +371,15 @@ def test_compute_script_content_hash_changes_with_narration_or_panel_keys() -> N
     assert compute_script_content_hash(changed_text) != hash_base
     changed_panels = build("第一版旁白文字", ["ep001:p_003"])
     assert compute_script_content_hash(changed_panels) != hash_base
+    beat_dump = base.beats[0].model_dump(mode="json")
+    beat_dump["visual"].pop("rendered_card_relpath", None)  # 派生字段不参与内容指纹
     assert hash_base == hashlib.sha256(
         json.dumps(
             {
                 "project_id": "p1",
                 "mode": "deep_commentary",
                 "selected_title": "标题",
-                "beats": [base.beats[0].model_dump(mode="json")],
+                "beats": [beat_dump],
             },
             ensure_ascii=False,
             sort_keys=True,
