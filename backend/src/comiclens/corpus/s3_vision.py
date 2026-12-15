@@ -5,9 +5,8 @@ stored under ``series_root/_global_cache/vision/``. Only valid panels (not blank
 ultra-thin or blacklisted) are sent to the vision model. Cached results are reused
 across runs, even if the episode's ``03_vision/vision.json`` was removed.
 
-No StoryBible / memory gating is accepted here: an optional
-``CharacterRegistry`` is the only contextual input, and it is injected into the
-prompt solely for name disambiguation.
+An optional ``CharacterRegistry`` is the only contextual input; it is injected
+into the prompt solely for name disambiguation.
 """
 
 from __future__ import annotations
