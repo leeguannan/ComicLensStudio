@@ -209,6 +209,7 @@ def create_app(
     app.state.llm_client = llm_client
     app.state.tts_client = tts_client
     app.state.render_runner = render_runner
+    app.state.config = None
 
     origins = [
         item.strip()
@@ -236,8 +237,10 @@ def create_app(
 
     install_exception_handlers(app)
 
+    from .routes.editorial import router as editorial_router
     from .routes.workspace import router as workspace_router
 
     app.include_router(workspace_router)
+    app.include_router(editorial_router)
 
     return app
