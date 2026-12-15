@@ -3,7 +3,7 @@
  * 左侧系列 / 项目切换，顶部 3 卡点步骤条，内容区按卡点切换。
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Check,
@@ -17,6 +17,10 @@ import {
   Users,
 } from "lucide-react";
 import { ApiError, api } from "./api/client";
+import CharacterRegistryModal from "./components/CharacterRegistryModal";
+import Gate1PlanView from "./components/Gate1PlanView";
+import Gate2ScriptReviewView from "./components/Gate2ScriptReviewView";
+import Gate3ComplianceExportView from "./components/Gate3ComplianceExportView";
 import type {
   ComplianceStatusResponse,
   ProjectSummary,
@@ -170,8 +174,12 @@ export default function App() {
     void refreshProjectState(selectedSeriesId, selectedProjectId);
   }, [refreshProjectState, selectedSeriesId, selectedProjectId]);
 
+  // 仅在「已签核 → 撤销签核」或项目切换时回落到卡点 #1，避免签核后导航竞态被重置。
+  const prevApprovedRef = useRef<boolean | null>(null);
   useEffect(() => {
-    if (!planApproved && (activeGate === "gate2" || activeGate === "gate3")) {
+    const wasApproved = prevApprovedRef.current;
+    prevApprovedRef.current = planApproved;
+    if (wasApproved === true && !planApproved && activeGate !== "gate1") {
       setActiveGate("gate1");
     }
   }, [activeGate, planApproved]);
@@ -480,30 +488,42 @@ export default function App() {
               {stateLoading && (
                 <div className="mb-3 text-xs text-console-muted">正在同步项目状态…</div>
               )}
-              <GatePlaceholder gate={activeGate} />
+              <div key={`${selectedSeriesId}/${selectedProjectId}/${activeGate}`}>
+                {activeGate === "gate1" && (
+                  <Gate1PlanView
+                    seriesId={selectedSeriesId}
+                    projectId={selectedProjectId}
+                    onChanged={() => void handleRefresh()}
+                    onNavigateGate2={() => setActiveGate("gate2")}
+                  />
+                )}
+                {activeGate === "gate2" && (
+                  <Gate2ScriptReviewView
+                    seriesId={selectedSeriesId}
+                    projectId={selectedProjectId}
+                    onChanged={() => void handleRefresh()}
+                    onNavigateGate3={() => setActiveGate("gate3")}
+                  />
+                )}
+                {activeGate === "gate3" && (
+                  <Gate3ComplianceExportView
+                    seriesId={selectedSeriesId}
+                    projectId={selectedProjectId}
+                    onChanged={() => void handleRefresh()}
+                  />
+                )}
+              </div>
             </>
           )}
         </div>
       </main>
 
-      {characterModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-          onClick={() => setCharacterModalOpen(false)}
-        >
-          <div className="console-panel w-full max-w-md p-5" onClick={(event) => event.stopPropagation()}>
-            <h2 className="text-base font-semibold">角色与音色注册表</h2>
-            <p className="mt-2 text-sm text-console-muted">角色音色编辑面板将在 M4-T5 接入。</p>
-            <button
-              type="button"
-              className="mt-4 rounded-md bg-indigo-500 px-3 py-1.5 text-sm text-white hover:bg-indigo-400"
-              onClick={() => setCharacterModalOpen(false)}
-            >
-              关闭
-            </button>
-          </div>
-        </div>
-      )}
+      <CharacterRegistryModal
+        seriesId={selectedSeriesId}
+        open={characterModalOpen}
+        onClose={() => setCharacterModalOpen(false)}
+        onSaved={() => void loadSeries(selectedSeriesId)}
+      />
     </div>
   );
 }
@@ -512,18 +532,6 @@ function EmptyState({ text }: { text: string }) {
   return (
     <div className="console-panel flex min-h-[240px] items-center justify-center p-6 text-center text-sm text-console-muted">
       {text}
-    </div>
-  );
-}
-
-function GatePlaceholder({ gate }: { gate: GateId }) {
-  const meta = GATE_META.find((item) => item.id === gate);
-  return (
-    <div className="console-panel flex min-h-[320px] flex-col items-center justify-center gap-2 p-8 text-center">
-      <div className="text-sm font-medium">{meta ? meta.index + " · " + meta.title : gate}</div>
-      <p className="max-w-md text-xs text-console-muted">
-        该卡点工作区将在后续原子任务中接入。顶部步骤条与左侧系列 / 项目切换已就绪。
-      </p>
     </div>
   );
 }
