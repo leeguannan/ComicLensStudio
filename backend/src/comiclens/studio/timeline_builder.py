@@ -100,10 +100,15 @@ def build_timeline(
     script = load_script(root, project_id)
     resolver = PanelResolver(root)
 
+    manifest_entries = {
+        entry.beat_id: entry for entry in getattr(tts_manifest, "entries", [])
+    }
     durations: dict[str, int] = {}
+    fingerprints: dict[str, str] = {}
     sfx_anchors: dict[str, list[tuple[str, int]]] = {}
-    for entry in getattr(tts_manifest, "entries", []):
+    for entry in manifest_entries.values():
         durations[entry.beat_id] = int(entry.duration_ms)
+        fingerprints[entry.beat_id] = str(getattr(entry, "fingerprint", "") or "")
         sfx_anchors[entry.beat_id] = [(a.sfx_key, a.offset_ms) for a in entry.sfx_anchors]
 
     beats: list[TimelineBeatEntry] = []
@@ -133,7 +138,12 @@ def build_timeline(
                 )
         previous_scene = beat.audio_scene
 
-        duration_ms = durations.get(beat.beat_id, beat.estimated_duration_ms)
+        manifest_entry = manifest_entries.get(beat.beat_id)
+        if manifest_entry is None:
+            raise TimelineBuildError(f"TTS manifest 缺少拍 {beat.beat_id} 的音频条目")
+        duration_ms = int(manifest_entry.duration_ms)
+        if duration_ms <= 0:
+            raise TimelineBuildError(f"TTS manifest 中拍 {beat.beat_id} 的时长非法：{duration_ms}")
         start_ms = cursor_ms
         end_ms = start_ms + max(1, duration_ms)
 
@@ -141,8 +151,28 @@ def build_timeline(
             panel_key = beat.visual.panel_keys[0] if beat.visual.panel_keys else ""
             record = resolver.resolve_record(panel_key) if panel_key else None
             visual_relpath = record.image_relpath if record is not None else ""
+            if not visual_relpath:
+                raise TimelineBuildError(f"拍 {beat.beat_id} 的 raw_panel 无法解析视觉路径：{panel_key!r}")
         else:
-            visual_relpath = f"projects/{project_id}/{beat.visual.rendered_card_relpath}"
+            rendered_relpath = str(beat.visual.rendered_card_relpath or "").strip()
+            if not rendered_relpath:
+                raise TimelineBuildError(
+                    f"拍 {beat.beat_id} 缺少 rendered_card_relpath（视觉卡未渲染）"
+                )
+            if (
+                rendered_relpath.startswith("/")
+                or rendered_relpath.startswith("~")
+                or (len(rendered_relpath) > 1 and rendered_relpath[1] == ":")
+                or Path(rendered_relpath).is_absolute()
+            ):
+                raise TimelineBuildError(
+                    f"拍 {beat.beat_id} 的 rendered_card_relpath 禁止绝对路径：{rendered_relpath!r}"
+                )
+            visual_relpath = f"projects/{project_id}/{rendered_relpath}"
+
+        fingerprint = fingerprints.get(beat.beat_id, "")
+        if not fingerprint:
+            raise TimelineBuildError(f"拍 {beat.beat_id} 缺少 TTS 缓存指纹")
 
         entry = TimelineBeatEntry(
             beat_id=beat.beat_id,
@@ -151,7 +181,7 @@ def build_timeline(
             audio_scene=beat.audio_scene,
             visual_relpath=visual_relpath,
             visual_kind=beat.visual.kind,
-            tts_audio_relpath=f"_global_cache/tts/{next((e.fingerprint for e in tts_manifest.entries if e.beat_id == beat.beat_id), '')}.wav",
+            tts_audio_relpath=f"_global_cache/tts/{fingerprint}.wav",
             subtitle_text=beat.narration_text,
         )
         beats.append(entry)

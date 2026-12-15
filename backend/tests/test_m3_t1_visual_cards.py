@@ -179,6 +179,11 @@ def test_render_all_card_kinds(workspace_root: Path) -> None:
     zoom_arr = np.asarray(Image.open(zoom).convert("RGB"))
     red_mask = (zoom_arr[:, :, 0] > 200) & (zoom_arr[:, :, 1] < 120) & (zoom_arr[:, :, 2] < 120)
     assert red_mask.sum() > 50
+    # M3-HOTFIX 回归：右下批注区（x∈[1136,1872], y∈[722,912]）必须真实渲染出文案像素，
+    # 而不是后画在已分离的 RGBA 小图上（原实现在 paste 后才写文字，成片看不到批注）。
+    strip = zoom_arr[722:912, 1136:1872]
+    light_text = (strip[:, :, 0] > 150) & (strip[:, :, 1] > 150) & (strip[:, :, 2] > 150)
+    assert int(light_text.sum()) > 400, f"annotation_zoom 批注区缺少亮色文字像素：{int(light_text.sum())}"
 
     # rendered_card_relpath 均为合法相对路径，且文件确实存在
     beat_by_id = {beat.beat_id: beat for beat in result.beats}

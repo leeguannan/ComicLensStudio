@@ -31,9 +31,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..core.config import AppConfig, TTSConfig, load_config
 from ..core.io_utils import write_bytes_atomic, write_json_atomic
 from ..core.schemas import (
     CharacterRegistry,
+    CharacterVoiceEntry,
     ProjectScript,
     ScriptBeat,
     compute_tts_cache_fingerprint,
@@ -63,6 +65,8 @@ __all__ = [
     "load_character_registry",
     "save_character_registry",
     "resolve_voice_id",
+    "resolve_voice_pitch",
+    "build_sfx_anchors",
     "strip_inline_sfx",
     "split_inline_sfx",
     "estimate_sfx_offset_ms",
@@ -161,6 +165,21 @@ def _stable_voice_for(speaker: str, gender: str) -> str:
     return pool[index]
 
 
+def resolve_voice_pitch(beat: ScriptBeat, registry: CharacterRegistry) -> int:
+    """按音色路由读取角色默认音高（旁白 / 未注册角色为 0）。"""
+    if beat.track == "commentary":
+        return 0
+    entry = _match_character(beat, registry)
+    return int(entry.default_pitch) if entry is not None else 0
+
+
+def _match_character(beat: ScriptBeat, registry: CharacterRegistry) -> CharacterVoiceEntry | None:
+    for entry in registry.characters:
+        if entry.canonical_name == beat.speaker or beat.speaker in entry.aliases:
+            return entry
+    return None
+
+
 def resolve_voice_id(beat: ScriptBeat, registry: CharacterRegistry) -> str:
     """``1 Beat = 1 Speaker`` 的多音色路由。
 
@@ -249,50 +268,82 @@ def estimate_sfx_offset_ms(
     *,
     duration_ms: int,
     word_timings: tuple[Any, ...] | None = None,
+    sfx_part_index: int | None = None,
 ) -> int:
-    """单条内联音效的相对偏移（毫秒），落在 ``[0, duration_ms]`` 内。
+    """第 ``sfx_part_index`` 个音效片段在单拍内的相对偏移（毫秒）。
 
-    有 ``word_timings`` 时按字级时间窗口累积定位；否则按可发音字符占比
-    线性估算。
+    偏移由「该音效之前已说出的文本字符数」决定，落在 ``[0, duration_ms]`` 内。
+    有 ``word_timings`` 时按字级时间窗口插值定位；否则按字符占比线性估算。
+    ``sfx_part_index`` 缺省时取第一个音效片段（向后兼容），多音效场景必须传入
+    当前片段在 ``parts`` 中的真实索引，才能让句首 / 句尾音效落点严格递增。
     """
     duration = max(1, int(duration_ms))
-    text_parts = [part for part in parts if part.kind == "text"]
-    sfx_part = next((part for part in parts if part.kind == "sfx"), None)
-    if sfx_part is None or not text_parts:
+    sfx_positions = [index for index, part in enumerate(parts) if part.kind == "sfx"]
+    if not sfx_positions:
         return 0
+    position = sfx_positions[0] if sfx_part_index is None else int(sfx_part_index)
+    if position < 0 or position >= len(parts) or parts[position].kind != "sfx":
+        position = sfx_positions[0]
 
-    if word_timings:
-        # 把字级时间戳按顺序摊到文字段上，累计到音效位置即停。
-        window: list[tuple[int, int, int]] = []  # (start_ms, end_ms, chars)
-        chars_left = 0
-        for timing in word_timings:
-            chars = max(1, len(getattr(timing, "text", "") or ""))
-            window.append((int(getattr(timing, "start_ms", 0)), int(getattr(timing, "end_ms", 0)), chars))
-            chars_left += chars
-        total_chars = sum(len(part.text) for part in text_parts) or chars_left or 1
-        consumed = 0
-        for part in text_parts:
-            if consumed + len(part.text) >= total_chars // 2:
-                break
-            consumed += len(part.text)
-        # 音效落点 = 前段文字累积到的字级窗口起点
-        covered = 0
-        for start_ms, _end_ms, chars in window:
-            if covered >= consumed:
-                return max(0, min(duration, start_ms))
-            covered += chars
-        return max(0, min(duration, window[-1][1] if window else 0))
-
-    total_chars = sum(len(part.text) for part in text_parts)
+    total_chars = sum(len(part.text) for part in parts if part.kind == "text")
     if total_chars <= 0:
         return 0
-    consumed = 0
-    for part in text_parts:
-        consumed += len(part.text)
-        if consumed * 2 >= total_chars:
-            break
-    ratio = min(1.0, max(0.0, (consumed - 1) / total_chars))
-    return max(0, min(duration, int(round(ratio * duration))))
+    chars_before = sum(len(part.text) for part in parts[:position] if part.kind == "text")
+    if chars_before >= total_chars:
+        return duration
+    if word_timings:
+        # 把「文本字符进度」等比映射到字级时间窗口上：总字级字符 / 总文本字符。
+        timing_chars = sum(max(1, len(getattr(t, "text", "") or "")) for t in word_timings)
+        if timing_chars > 0:
+            target = chars_before * timing_chars / total_chars
+            covered = 0.0
+            last_end = 0
+            for timing in word_timings:
+                start_ms = int(getattr(timing, "start_ms", 0))
+                end_ms = int(getattr(timing, "end_ms", start_ms))
+                width = max(1, len(getattr(timing, "text", "") or ""))
+                if target <= covered + width:
+                    fraction = (target - covered) / width
+                    offset = start_ms + round(fraction * max(0, end_ms - start_ms))
+                    return max(0, min(duration, offset))
+                covered += width
+                last_end = end_ms
+            return max(0, min(duration, last_end))
+    return max(0, min(duration, int(round(chars_before / total_chars * duration))))
+
+
+def build_sfx_anchors(
+    parts: Sequence[_SfxPart],
+    *,
+    duration_ms: int,
+    word_timings: Sequence[Any] | None = None,
+) -> list[SfxAnchor]:
+    """按当前拍自己的 ``sfx_parts`` 动态计算全部内联音效锚点。"""
+    anchors: list[SfxAnchor] = []
+    for index, part in enumerate(parts):
+        if part.kind != "sfx":
+            continue
+        offset = estimate_sfx_offset_ms(
+            parts,
+            duration_ms=duration_ms,
+            word_timings=tuple(word_timings) if word_timings else None,
+            sfx_part_index=index,
+        )
+        anchors.append(SfxAnchor(sfx_key=part.text, offset_ms=offset))
+    return anchors
+
+
+def _serialize_word_timings(word_timings: Sequence[Any] | None) -> list[dict[str, Any]]:
+    serialized: list[dict[str, Any]] = []
+    for timing in word_timings or ():
+        serialized.append(
+            {
+                "text": str(getattr(timing, "text", "") or ""),
+                "start_ms": int(getattr(timing, "start_ms", 0)),
+                "end_ms": int(getattr(timing, "end_ms", 0)),
+            }
+        )
+    return serialized
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +364,7 @@ def _meta_payload(
     speed: float,
     synth_text: str,
     duration_ms: int,
-    sfx_anchors: list[SfxAnchor],
+    word_timings: list[dict[str, Any]],
 ) -> dict[str, Any]:
     return {
         "fingerprint": fingerprint,
@@ -327,12 +378,22 @@ def _meta_payload(
         "speed": speed,
         "synth_text": synth_text,
         "duration_ms": duration_ms,
-        "sfx_anchors": [
-            {"sfx_key": anchor.sfx_key, "offset_ms": anchor.offset_ms}
-            for anchor in sfx_anchors
-        ],
+        # 只缓存与文本内容绑定的事实（时长 / 字级时间戳），音效锚点由调用方
+        # 按自己当前拍的 sfx_parts 动态计算，绝不跨项目复用。
+        "word_timings": word_timings,
         "created_at": _utc_now_iso(),
     }
+
+
+def _resolve_tts_config(config: AppConfig | TTSConfig | None) -> TTSConfig:
+    if isinstance(config, TTSConfig):
+        return config
+    if isinstance(config, AppConfig):
+        return config.tts
+    try:
+        return load_config().tts
+    except (OSError, ValueError, TypeError):
+        return TTSConfig()
 
 
 def _read_meta(cache_path: Path) -> dict[str, Any] | None:
@@ -353,18 +414,21 @@ async def synthesize_project_tts(
     client: TTSClient | None = None,
     force: bool = False,
     registry: CharacterRegistry | None = None,
+    config: AppConfig | TTSConfig | None = None,
 ) -> TTSManifest:
     """合成整部项目剧本：全局缓存 → 多音色路由 → 合规时长回流。
 
     ``client`` 缺省构造真实 ``MiniMaxTTS``；测试可注入 Mock 客户端。
     缓存键覆盖 model / voice_id / language / tts_text / emotion /
-    emotion_instruction / sound_effect / speed / pitch。
+    emotion_instruction / sound_effect / speed / pitch；model / language 来自
+    ``AppConfig.tts``，pitch 来自角色注册表的 ``default_pitch``。
     """
     root = Path(series_root).expanduser().resolve()
     project = load_project(root, project_id)
     script = load_script(root, project_id)
     active_registry = registry or load_character_registry(root, series_id=project.series_id)
-    synth_client = client or MiniMaxTTS()
+    tts_cfg = _resolve_tts_config(config)
+    synth_client = client or MiniMaxTTS(model=tts_cfg.model)
 
     cache_dir = root / TTS_CACHE_RELDIR
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -375,24 +439,23 @@ async def synthesize_project_tts(
 
     for beat in script.beats:
         voice_id = resolve_voice_id(beat, active_registry)
+        pitch = resolve_voice_pitch(beat, active_registry)
         spoken = apply_pronunciation_overrides(beat.tts_text, active_registry.pronunciation_overrides)
         synth_text = strip_inline_sfx(spoken)
         fingerprint = compute_tts_cache_fingerprint(
-            model=DEFAULT_MODEL,
+            model=tts_cfg.model,
             voice_id=voice_id,
             tts_text=synth_text,
             emotion=beat.emotion,
             emotion_instruction=beat.emotion_instruction,
             sound_effect=beat.sound_effect,
             speed=beat.speed,
-            pitch=0,
-            language="zh-CN",
+            pitch=pitch,
+            language=tts_cfg.language,
         )
         cache_path = cache_dir / f"{fingerprint}.wav"
 
         sfx_parts = split_inline_sfx(spoken)
-        result: TTSResult | None = None
-        cache_hit = False
 
         if not force and cache_path.is_file():
             meta = _read_meta(cache_path)
@@ -401,11 +464,10 @@ async def synthesize_project_tts(
                     duration_ms = int(meta.get("duration_ms") or wav_duration_ms(cache_path.read_bytes(), 32000))
                 except (OSError, ValueError, TypeError):
                     duration_ms = wav_duration_ms(cache_path.read_bytes(), 32000)
-                anchors = [
-                    SfxAnchor(sfx_key=str(item["sfx_key"]), offset_ms=int(item["offset_ms"]))
-                    for item in (meta.get("sfx_anchors") or [])
-                    if isinstance(item, dict) and item.get("sfx_key")
-                ]
+                cached_timings = meta.get("word_timings") or []
+                anchors = build_sfx_anchors(
+                    sfx_parts, duration_ms=duration_ms, word_timings=cached_timings
+                )
                 entries.append(
                     TTSAudioEntry(
                         beat_id=beat.beat_id,
@@ -422,41 +484,35 @@ async def synthesize_project_tts(
                 continue
         misses += 1
 
-        result = await synth_client.synthesize(
+        result: TTSResult = await synth_client.synthesize(
             synth_text,
             voice_id=voice_id,
             emotion=beat.emotion,
             emotion_instruction=beat.emotion_instruction,
-            language="zh-CN",
+            language=tts_cfg.language,
             sound_effect=beat.sound_effect,
             speed=beat.speed,
+            pitch=pitch,
             subtitle_enable=True,
         )
         write_bytes_atomic(cache_path, result.audio_bytes)
         duration_ms = result.duration_ms or wav_duration_ms(result.audio_bytes, result.sample_rate)
-        anchors: list[SfxAnchor] = []
-        for part in sfx_parts:
-            if part.kind != "sfx":
-                continue
-            offset = estimate_sfx_offset_ms(
-                sfx_parts,
-                duration_ms=duration_ms,
-                word_timings=result.word_timings,
-            )
-            anchors.append(SfxAnchor(sfx_key=part.text, offset_ms=offset))
+        anchors = build_sfx_anchors(
+            sfx_parts, duration_ms=duration_ms, word_timings=result.word_timings
+        )
         meta_payload = _meta_payload(
             fingerprint=fingerprint,
             beat_id=beat.beat_id,
             voice_id=voice_id,
-            model=DEFAULT_MODEL,
-            language="zh-CN",
+            model=tts_cfg.model,
+            language=tts_cfg.language,
             emotion=beat.emotion,
             emotion_instruction=beat.emotion_instruction,
             sound_effect=beat.sound_effect,
             speed=beat.speed,
             synth_text=synth_text,
             duration_ms=duration_ms,
-            sfx_anchors=anchors,
+            word_timings=_serialize_word_timings(result.word_timings),
         )
         write_json_atomic(cache_path.with_suffix(".meta.json"), meta_payload)
         entries.append(

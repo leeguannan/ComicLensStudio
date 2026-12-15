@@ -278,6 +278,37 @@ def test_timeline_without_bgm_files_yields_empty_segments(series: Path) -> None:
     assert timeline.bgm_segments == []
 
 
+def test_m3_hotfix_missing_manifest_entry_raises(series: Path) -> None:
+    """M3-HOTFIX: TTS manifest 缺拍位时禁止静默回退到估算时长。"""
+    from comiclens.studio.timeline_builder import TimelineBuildError
+
+    _init_and_script(series)
+    manifest = _manifest()
+    manifest.entries = [e for e in manifest.entries if e.beat_id != "b2"]
+    with pytest.raises(TimelineBuildError, match="b2"):
+        build_timeline(series, "proj_a", manifest)
+
+
+def test_m3_hotfix_missing_visual_or_fingerprint_raises(series: Path) -> None:
+    """M3-HOTFIX: 视觉卡未渲染或 TTS 指纹为空必须报错，禁止产出残缺时间轴。"""
+    from comiclens.studio.timeline_builder import TimelineBuildError
+
+    _init_and_script(series)
+    manifest = _manifest()
+    for entry in manifest.entries:
+        if entry.beat_id == "b1":
+            entry.fingerprint = ""
+    with pytest.raises(TimelineBuildError, match="b1"):
+        build_timeline(series, "proj_a", manifest)
+
+    script = load_script(series, "proj_a")
+    beats = [b.model_copy(update={"visual": b.visual.model_copy(update={"rendered_card_relpath": ""})})
+             if b.beat_id == "b1" else b for b in script.beats]
+    save_script(series, "proj_a", script.model_copy(update={"beats": beats}))
+    with pytest.raises(TimelineBuildError, match="rendered_card_relpath"):
+        build_timeline(series, "proj_a", _manifest())
+
+
 def test_timeline_bgm_relative_path_rejects_absolute(series: Path) -> None:
     _init_and_script(series)
     from comiclens.studio.timeline_builder import TimelineBuildError

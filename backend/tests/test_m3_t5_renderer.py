@@ -388,6 +388,25 @@ def test_draft_allowed_on_red_and_final_override_allowed(
     assert final_result.fps == 30
 
 
+def test_final_tampered_script_json_blocks_with_live_hash_before_ffmpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3-HOTFIX: 篡改 script.json（即使保留旧 script_content_hash 字段）必须被实时哈希阻断。"""
+    root, pid = _setup_project(tmp_path)
+    script_path = project_root_for(root, pid) / "02_script" / "script.json"
+    raw = json.loads(script_path.read_text(encoding="utf-8"))
+    # 篡改 narration_text 但保留原 hash 字段，模拟「只改内容不刷新哈希」的绕过。
+    raw["beats"][0]["narration_text"] = "被篡改后的字幕文本，旧哈希字段仍在。"
+    raw["beats"][0]["tts_text"] = "被篡改后的字幕文本，旧哈希字段仍在。"
+    script_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    fake = FakeRun()
+    monkeypatch.setattr(renderer_mod, "run_ffmpeg", fake)
+    with pytest.raises(StaleComplianceReportError):
+        render_project(root, pid, draft=False)
+    assert fake.calls == []
+
+
 def test_final_stale_report_raises_before_ffmpeg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

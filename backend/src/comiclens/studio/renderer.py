@@ -38,6 +38,7 @@ from .compliance import (
     assert_export_allowed,
 )
 from .project_store import (
+    compute_script_content_hash,
     load_compliance_report,
     load_project,
     load_script,
@@ -767,14 +768,18 @@ def render_project(
     script = load_script(root, project_id)
 
     # ---- 合规门禁（必须在任何 ffmpeg 调用之前）----
+    # 门禁以实时重算的内容哈希为准，绝不信任 script.json 里静态的旧 hash 字段。
+    live_hash = compute_script_content_hash(script)
     if not draft:
         try:
             report = load_compliance_report(root, project_id)
         except FileNotFoundError as exc:
             raise ComplianceBlockedError([]) from exc
-        assert_export_allowed(report, script.script_content_hash)
+        assert_export_allowed(report, live_hash)
 
     timeline = load_timeline(root, project_id)
+    if timeline.script_content_hash != live_hash:
+        raise StaleComplianceReportError(timeline.script_content_hash, live_hash)
     cfg = render_config(draft)
     project_root = project_root_for(root, project_id)
     cache_dir = root / SEGMENT_CACHE_RELDIR

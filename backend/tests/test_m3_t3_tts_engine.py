@@ -383,6 +383,79 @@ def test_strip_and_split_inline_sfx() -> None:
     assert parts[1].text == "whoosh"
 
 
+def test_m3_hotfix_multiple_sfx_offsets_strictly_increase_and_cache_anchors_are_project_local(
+    series: Path,
+) -> None:
+    """M3-HOTFIX: 同一拍多个 [sfx:...] 锚点位置必须真正递进，缓存命中也不得携带旧项目音效。"""
+    _init_project(series)
+    payload = _script_payload()
+    payload["beats"][1]["tts_text"] = "[sfx:whoosh]前段文字[sfx:page_turn]后段文字[sfx:sparkle_ding]结尾"
+    payload["beats"][1]["narration_text"] = "她说的这句话才是全话的核心。"
+    _save_script(series, payload)
+
+    # 800ms / 1700ms / 2500ms 字级窗口下，三个音效应分别落在句首、句中与句尾。
+    timings = (
+        WordTiming(text="前段文字", start_ms=0, end_ms=800),
+        WordTiming(text="后段文字", start_ms=800, end_ms=1700),
+        WordTiming(text="结尾", start_ms=1700, end_ms=2500),
+    )
+    client = FakeTTS(duration_ms=2500, word_timings=timings)
+    manifest = synthesize_project_tts(series, "proj_a", client=client, registry=_registry_with_characters())
+    entry = next(e for e in manifest.entries if e.beat_id == "b2")
+    assert [a.sfx_key for a in entry.sfx_anchors] == ["whoosh", "page_turn", "sparkle_ding"]
+    offsets = [a.offset_ms for a in entry.sfx_anchors]
+    assert offsets[0] < offsets[1] < offsets[2], offsets
+    assert 0 <= offsets[0] <= 2500 and 0 <= offsets[2] <= 2500
+
+    # 同一缓存指纹下复制到另一个项目：项目 A 的锚点绝不回流到项目 B。
+    _init_project(series, "proj_b")
+    payload_b = _script_payload()
+    payload_b["project_id"] = "proj_b"
+    payload_b["beats"][1]["tts_text"] = "前段文字后段文字结尾"
+    _save_script(series, payload_b, project_id="proj_b")
+    client_b = FakeTTS(duration_ms=2500, word_timings=timings)
+    manifest_b = synthesize_project_tts(series, "proj_b", client=client_b, registry=_registry_with_characters())
+    entry_b = next(e for e in manifest_b.entries if e.beat_id == "b2")
+    assert entry_b.cache_hit is True
+    assert entry_b.sfx_anchors == []  # 项目 B 的 b2 没有内联音效
+    assert len(client_b.calls) == 0
+
+
+def test_m3_hotfix_tts_config_and_character_pitch_are_forwarded(series: Path) -> None:
+    """M3-HOTFIX: 配置的 model / language 与角色 default_pitch 必须进入调用与缓存指纹。"""
+    from comiclens.core.config import TTSConfig
+
+    _init_project(series)
+    payload = _script_payload()
+    _save_script(series, payload)
+    registry = _registry_with_characters()
+    registry.characters[0].default_pitch = 3
+    registry.characters[0].voice_id = "female-yujie"
+
+    seen: list[dict[str, Any]] = []
+
+    class RecordingTTS(FakeTTS):
+        async def synthesize(self, text, *, voice_id, emotion="neutral", emotion_instruction="",
+                             language="zh-CN", sound_effect="", speed=1.0, pitch=0,
+                             subtitle_enable=False) -> TTSResult:
+            seen.append({"voice_id": voice_id, "language": language, "pitch": pitch, "text": text})
+            return await super().synthesize(
+                text, voice_id=voice_id, emotion=emotion, emotion_instruction=emotion_instruction,
+                language=language, sound_effect=sound_effect, speed=speed, pitch=pitch,
+                subtitle_enable=subtitle_enable,
+            )
+
+    cfg = TTSConfig(model="speech-2.8-hd", language="zh-CN")
+    synthesize_project_tts(
+        series, "proj_a", client=RecordingTTS(), registry=registry, config=cfg,
+    )
+    lin_call = next(c for c in seen if c["voice_id"] == "female-yujie")
+    assert lin_call["pitch"] == 3
+    assert lin_call["language"] == "zh-CN"
+    narrator_call = next(c for c in seen if c["voice_id"] == "Chinese (Mandarin)_Radio_Host")
+    assert narrator_call["pitch"] == 0
+
+
 def test_resolve_voice_id_routing() -> None:
     registry = _registry_with_characters()
     beat_narrator = ScriptBeat(

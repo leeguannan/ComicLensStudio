@@ -294,12 +294,31 @@ def _render_annotation_zoom(
     mid = (highlight[1] + highlight[3]) // 2
     draw.line([(highlight[2], mid), (right_box[0], mid)], fill=HIGHLIGHT_RED, width=3)
 
-    strip = Image.new("RGBA", (right_box[2] - right_box[0], 190), (10, 13, 19, 232))
-    img.paste(strip, (right_box[0], right_box[1] + (right_box[3] - right_box[1]) - 190), strip)
+    strip_h = 190
+    strip_w = right_box[2] - right_box[0]
+    strip = Image.new("RGBA", (strip_w, strip_h), (10, 13, 19, 232))
     strip_draw = ImageDraw.Draw(strip)
-    strip_draw.text((28, 22), visual.card_headline or beat.narration_text[:24], font=_load_font(40), fill=TEXT_PRIMARY)
+    # 先写字、最后再 paste：否则文字画在已分离的 strip 上不会出现在成图上。
+    headline_font = _load_font(40)
+    sub_font = _load_font(30)
+    headline_lines = _wrap_text(
+        visual.card_headline or beat.narration_text[:24],
+        headline_font,
+        max_width=strip_w - 56,
+        max_lines=2,
+    )
+    cursor_y = 12
+    for line in headline_lines:
+        strip_draw.text((28, cursor_y), line, font=headline_font, fill=TEXT_PRIMARY)
+        cursor_y += 46
     if visual.card_subtext:
-        strip_draw.text((28, 86), visual.card_subtext, font=_load_font(30), fill=TEXT_SECONDARY)
+        sub_lines = _wrap_text(visual.card_subtext, sub_font, max_width=strip_w - 56, max_lines=2)
+        for line in sub_lines:
+            if cursor_y + 36 > strip_h:
+                break
+            strip_draw.text((28, cursor_y + 2), line, font=sub_font, fill=TEXT_SECONDARY)
+            cursor_y += 36
+    img.paste(strip, (right_box[0], right_box[1] + (right_box[3] - right_box[1]) - strip_h), strip)
 
     episode_no, _ = parse_panel_key(panel_key)
     badge_font = _load_font(28)
