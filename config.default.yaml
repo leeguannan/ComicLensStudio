@@ -1,0 +1,29 @@
+# ComicLens Studio default configuration (16:9 landscape, Mode A).
+workspace: ./workspace
+
+model:
+  vision_model: qwen3.7-plus
+  planner_model: qwen4-max
+  planner_fallbacks:
+    - qwen3.8-max
+    - qwen3.7-plus
+    - qwen-plus
+  script_model: qwen3.7-plus
+  bailian_base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+
+video:
+  width: 1920
+  height: 1080
+  fps: 30
+  safe_width: 1360
+  safe_height: 900
+  safe_top: 36
+  draft_width: 960
+  draft_height: 540
+  draft_fps: 15
+
+tts:
+  provider: minimax
+  model: speech-2.8-hd
+  narrator_voice_id: Chinese (Mandarin)_Radio_Host
+  language: zh-CN

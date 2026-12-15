@@ -1,0 +1,18 @@
+# Runtime outputs and local-only state
+workspace/
+.env
+.venv/
+backend/.venv/
+dist/
+build/
+*.egg-info/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# macOS
+.DS_Store
