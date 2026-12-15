@@ -238,9 +238,11 @@ def create_app(
     install_exception_handlers(app)
 
     from .routes.editorial import router as editorial_router
+    from .routes.render import router as render_router
     from .routes.workspace import router as workspace_router
 
     app.include_router(workspace_router)
     app.include_router(editorial_router)
+    app.include_router(render_router)
 
     return app

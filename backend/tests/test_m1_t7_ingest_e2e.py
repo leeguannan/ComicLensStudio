@@ -218,18 +218,19 @@ def test_five_episode_e2e_ingest_resolve_and_zero_call_rerun(tmp_path: Path, cap
     assert "VLM 缓存命中 10" in second_out
 
 
-@pytest.mark.parametrize("name", ["serve"])
-def test_placeholder_commands_exit_nonzero(name: str, capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main([name]) != 0
-    captured = capsys.readouterr()
-    assert "尚未在 M1 实现" in captured.err
+def test_placeholder_commands_are_cleared(capsys: pytest.CaptureFixture[str]) -> None:
+    """M4-T3 之后所有 CLI 子命令正式可用，不再存在占位命令。"""
+    assert cli.PLACEHOLDER_COMMANDS == ()
+    for name in ["ingest", "resolve", "plan", "approve-plan", "script", "audit", "render", "serve"]:
+        assert name in cli.build_parser()._subparsers._group_actions[0].choices  # type: ignore[attr-defined]
 
 
 def test_placeholder_commands_parsed_by_build_parser() -> None:
     parser = cli.build_parser()
     for name in ["ingest", "resolve", "plan", "script", "render", "serve"]:
-        if name in cli.PLACEHOLDER_COMMANDS:
-            argv = [name]
+        if name == "serve":
+            # M4-T3：serve 已正式实现，使用其官方参数解析
+            argv = [name, "--port", "8123"]
         elif name == "ingest":
             argv = [name, "--series", "s", "--source", "/tmp/x"]
         elif name in ("plan", "script"):

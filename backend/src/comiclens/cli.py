@@ -52,7 +52,7 @@ from .studio.visual_cards import render_project_visual_cards
 
 __all__ = ["build_parser", "main"]
 
-PLACEHOLDER_COMMANDS = ("serve",)
+PLACEHOLDER_COMMANDS: tuple[str, ...] = ()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -115,8 +115,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--bgm-drama", default=None, help="drama_clip 声场 BGM 文件")
     p_render.add_argument("--workspace", default=None, help="工作区目录")
 
-    for name in PLACEHOLDER_COMMANDS:
+    for name in PLACEHOLDER_COMMANDS:  # pragma: no cover - 占位命令已全部清零
         sub.add_parser(name, help=f"{name}（后续里程碑实现）")
+
+    p_serve = sub.add_parser("serve", help="启动 M4 审核台 FastAPI 服务（uvicorn）")
+    p_serve.add_argument("--host", default="127.0.0.1", help="监听地址（缺省 127.0.0.1）")
+    p_serve.add_argument("--port", type=int, default=8123, help="监听端口（缺省 8123）")
+    p_serve.add_argument("--workspace", default=None, help="工作区目录（缺省取 CLS_WORKSPACE / 配置）")
 
     return parser
 
@@ -553,6 +558,21 @@ async def _cmd_render(args: argparse.Namespace, *, tts_client: Any | None = None
         return 1
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    """启动 FastAPI 审核台（uvicorn）。"""
+    import uvicorn
+
+    from .web.server import create_app, ensure_workspace
+
+    workspace = ensure_workspace(_workspace_dir(args.workspace))
+    app = create_app(workspace)
+    host = str(getattr(args, "host", "127.0.0.1") or "127.0.0.1")
+    port = int(getattr(args, "port", 8123) or 8123)
+    print(f"ComicLens Studio 审核台启动：http://{host}:{port}")
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+    return 0
+
+
 def main(
     argv: "Sequence[str] | None" = None,
     *,
@@ -565,12 +585,8 @@ def main(
     if args.command is None:
         parser.print_help()
         return 2
-    if args.command in PLACEHOLDER_COMMANDS:
-        print(
-            f"comiclens {args.command}：尚未在 M1 实现，将在后续里程碑提供。",
-            file=sys.stderr,
-        )
-        return 2
+    if args.command == "serve":
+        return _cmd_serve(args)
     if args.command == "ingest":
         return asyncio.run(
             _cmd_ingest(args, llm_client=llm_client, http_client=http_client)
