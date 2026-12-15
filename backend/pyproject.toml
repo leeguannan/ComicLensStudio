@@ -38,3 +38,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = [
+    "slow: real ffmpeg/end-to-end tests (opt-in via -m slow or full run)",
+]
