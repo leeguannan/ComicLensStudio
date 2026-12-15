@@ -218,7 +218,7 @@ def test_five_episode_e2e_ingest_resolve_and_zero_call_rerun(tmp_path: Path, cap
     assert "VLM 缓存命中 10" in second_out
 
 
-@pytest.mark.parametrize("name", ["plan", "script", "render", "serve"])
+@pytest.mark.parametrize("name", ["render", "serve"])
 def test_placeholder_commands_exit_nonzero(name: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main([name]) != 0
     captured = capsys.readouterr()
@@ -228,7 +228,15 @@ def test_placeholder_commands_exit_nonzero(name: str, capsys: pytest.CaptureFixt
 def test_placeholder_commands_parsed_by_build_parser() -> None:
     parser = cli.build_parser()
     for name in ["ingest", "resolve", "plan", "script", "render", "serve"]:
-        assert parser.parse_args([name] if name in cli.PLACEHOLDER_COMMANDS else [name, "--series", "s", "--source", "/tmp/x"] if name == "ingest" else [name, "--series", "s", "--panel", "ep001:p_001"]).command == name
+        if name in cli.PLACEHOLDER_COMMANDS:
+            argv = [name]
+        elif name == "ingest":
+            argv = [name, "--series", "s", "--source", "/tmp/x"]
+        elif name in ("plan", "script"):
+            argv = [name, "--series", "s", "--project", "p1"]
+        else:
+            argv = [name, "--series", "s", "--panel", "ep001:p_001"]
+        assert parser.parse_args(argv).command == name
 
 
 def test_ingest_episodes_report_and_catalog_progress(tmp_path: Path) -> None:

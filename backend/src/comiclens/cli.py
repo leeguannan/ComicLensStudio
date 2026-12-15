@@ -23,12 +23,29 @@ from .corpus.s0_catalog import (
     import_local_catalog,
     load_catalog,
     local_episode_dirs,
+    parse_episode_selection,
     save_catalog,
 )
+from .providers.llm_bailian import BailianClient
+from .studio.compliance import (
+    ComplianceGuard,
+    apply_manual_override,
+    format_compliance_dashboard,
+)
+from .studio.planner import approve_editorial_plan, generate_editorial_plan
+from .studio.project_store import (
+    compute_script_content_hash,
+    init_project,
+    load_project,
+    load_script,
+    save_compliance_report,
+    save_script,
+)
+from .studio.scriptwriter import PlanNotApprovedError, generate_script
 
 __all__ = ["build_parser", "main"]
 
-PLACEHOLDER_COMMANDS = ("plan", "script", "render", "serve")
+PLACEHOLDER_COMMANDS = ("render", "serve")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -54,6 +71,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_resolve.add_argument("--panel", required=True, help="全局复合键，如 ep001:p_012")
     p_resolve.add_argument("--workspace", default=None, help="工作区目录")
     p_resolve.add_argument("--json", action="store_true", help="以 JSON 输出")
+
+    p_plan = sub.add_parser("plan", help="阶段一：生成跨话选题策划（AI 只出草案，不自动签核）")
+    p_plan.add_argument("--series", required=True, help="系列 ID")
+    p_plan.add_argument("--project", required=True, help="项目 ID")
+    p_plan.add_argument("--episodes", default=None, help="来源话次范围，如 1-5（缺省取项目配置或 1-5）")
+    p_plan.add_argument("--workspace", default=None, help="工作区目录")
+
+    p_approve = sub.add_parser("approve-plan", help="卡点 #1：人工签核选题策划并选择标题")
+    p_approve.add_argument("--series", required=True, help="系列 ID")
+    p_approve.add_argument("--project", required=True, help="项目 ID")
+    title_group = p_approve.add_mutually_exclusive_group()
+    title_group.add_argument("--title-index", type=int, default=None, help="备选标题序号（从 0 开始）")
+    title_group.add_argument("--title", default=None, help="自定义成片标题")
+    p_approve.add_argument("--notes", default=None, help="人工补充观点（将注入编剧 Prompt）")
+    p_approve.add_argument("--workspace", default=None, help="工作区目录")
+
+    p_script = sub.add_parser("script", help="阶段二：生成双轨评析脚本并自动合规审计")
+    p_script.add_argument("--series", required=True, help="系列 ID")
+    p_script.add_argument("--project", required=True, help="项目 ID")
+    p_script.add_argument("--workspace", default=None, help="工作区目录")
+
+    p_audit = sub.add_parser("audit", help="重新计算脚本指纹并刷新 5 项合规仪表盘")
+    p_audit.add_argument("--series", required=True, help="系列 ID")
+    p_audit.add_argument("--project", required=True, help="项目 ID")
+    p_audit.add_argument("--override-reason", default=None, help="红灯时的人工强制放行理由（>= 6 字）")
+    p_audit.add_argument("--workspace", default=None, help="工作区目录")
 
     for name in PLACEHOLDER_COMMANDS:
         sub.add_parser(name, help=f"{name}（后续里程碑实现）")
@@ -225,6 +268,174 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _series_root_for(args: argparse.Namespace) -> Path:
+    series_id = _safe_series_id(args.series)
+    return _workspace_dir(args.workspace) / series_id
+
+
+def _print_dashboard_and_status(report: Any) -> None:
+    print(format_compliance_dashboard(report))
+
+
+async def _cmd_plan(
+    args: argparse.Namespace,
+    *,
+    llm_client: Any | None = None,
+) -> int:
+    cfg = load_config()
+    try:
+        series_root = _series_root_for(args)
+    except ValueError as exc:
+        print(f"comiclens plan 失败：{exc}", file=sys.stderr)
+        return 1
+
+    project_id = args.project
+    try:
+        try:
+            project = load_project(series_root, project_id)
+        except FileNotFoundError:
+            project = None
+        if args.episodes:
+            episodes = parse_episode_selection(args.episodes)
+            if project is None or list(project.source_episodes) != episodes:
+                project = init_project(
+                    series_root,
+                    series_id=_safe_series_id(args.series),
+                    project_id=project_id,
+                    source_episodes=episodes,
+                )
+        elif project is None:
+            raise ValueError(
+                "项目尚未初始化，请通过 --episodes 指定来源话次范围（如 --episodes 1-5）"
+            )
+
+        owns_client = llm_client is None
+        client = llm_client if llm_client is not None else BailianClient(config=cfg)
+        try:
+            plan = await generate_editorial_plan(
+                client,
+                series_root=series_root,
+                project_id=project_id,
+                config=cfg,
+            )
+        finally:
+            if owns_client and hasattr(client, "aclose"):
+                await client.aclose()
+    except Exception as exc:
+        print(f"comiclens plan 失败：{exc}", file=sys.stderr)
+        return 1
+
+    print(f"项目：series={_safe_series_id(args.series)} project={project_id}")
+    print(f"来源话次：{', '.join(f'ep{n:03d}' for n in project.source_episodes)}")
+    print(f"核心评析论点：{plan.core_thesis}")
+    print("备选标题：")
+    for index, title in enumerate(plan.title_candidates):
+        print(f"  [{index}] {title}")
+    print("高光切片区间：")
+    for clip in plan.highlight_clips:
+        print(
+            f"  - {clip.clip_id}《{clip.title}》"
+            f"{clip.start_panel_key} ~ {clip.end_panel_key}"
+            f"（{clip.explosion_reason or '情绪爆点'}）"
+        )
+    print("分析维度：")
+    for dimension in plan.analysis_dimensions:
+        print(f"  - {dimension.heading}：{dimension.thesis}")
+    print("当前签核状态：approved=False（AI 仅出草案，尚未签核）")
+    print(
+        "请执行 approve-plan 签核："
+        f"comiclens approve-plan --series {_safe_series_id(args.series)} "
+        f"--project {project_id} --title-index 0"
+    )
+    return 0
+
+
+def _cmd_approve_plan(args: argparse.Namespace) -> int:
+    try:
+        series_root = _series_root_for(args)
+        title_index = args.title_index if args.title_index is not None else 0
+        plan = approve_editorial_plan(
+            series_root,
+            args.project,
+            selected_title=args.title,
+            title_index=title_index,
+            human_notes=args.notes,
+        )
+    except Exception as exc:
+        print(f"comiclens approve-plan 失败：{exc}", file=sys.stderr)
+        return 1
+
+    print(f"卡点 #1 签核完成：project={plan.project_id}")
+    print(f"已选成片标题：{plan.selected_title}")
+    print(f"人工补充观点：{plan.human_notes or '（无）'}")
+    print(f"approved={plan.approved} approved_at={plan.approved_at}")
+    return 0
+
+
+async def _cmd_script(
+    args: argparse.Namespace,
+    *,
+    llm_client: Any | None = None,
+) -> int:
+    cfg = load_config()
+    try:
+        series_root = _series_root_for(args)
+        owns_client = llm_client is None
+        client = llm_client if llm_client is not None else BailianClient(config=cfg)
+        try:
+            script, report = await generate_script(
+                client,
+                series_root=series_root,
+                project_id=args.project,
+                config=cfg,
+            )
+        finally:
+            if owns_client and hasattr(client, "aclose"):
+                await client.aclose()
+    except PlanNotApprovedError as exc:
+        print(
+            f"comiclens script 失败：{exc}。请先执行 approve-plan 完成卡点 #1 签核。",
+            file=sys.stderr,
+        )
+        return 1
+    except Exception as exc:
+        print(f"comiclens script 失败：{exc}", file=sys.stderr)
+        return 1
+
+    total_ms = sum(beat.estimated_duration_ms for beat in script.beats)
+    print(f"已生成双轨脚本：project={script.project_id} 标题=《{script.selected_title}》")
+    print(f"拍数：{len(script.beats)}  估算总时长：{total_ms / 1000:.1f}s")
+    print(f"脚本指纹：{script.script_content_hash}")
+    print("产物：02_script/script.json、02_script/compliance_report.json")
+    _print_dashboard_and_status(report)
+    if not report.all_passed and not report.manual_override:
+        print("提示：草稿脚本已保留供人工精校；请修正后执行 comiclens audit 复验。")
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    try:
+        series_root = _series_root_for(args)
+        project = load_project(series_root, args.project)
+        script = load_script(series_root, args.project)
+        refreshed_hash = compute_script_content_hash(script)
+        if script.script_content_hash != refreshed_hash:
+            script = script.model_copy(update={"script_content_hash": refreshed_hash})
+            save_script(series_root, args.project, script)
+        report = ComplianceGuard(series_root, project).evaluate(script)
+        if args.override_reason is not None and not report.all_passed:
+            report = apply_manual_override(report, args.override_reason)
+        save_compliance_report(series_root, args.project, report)
+    except Exception as exc:
+        print(f"comiclens audit 失败：{exc}", file=sys.stderr)
+        return 1
+
+    _print_dashboard_and_status(report)
+    if report.all_passed or report.manual_override:
+        return 0
+    return 1
+
+
 def main(
     argv: "Sequence[str] | None" = None,
     *,
@@ -248,6 +459,14 @@ def main(
         )
     if args.command == "resolve":
         return _cmd_resolve(args)
+    if args.command == "plan":
+        return asyncio.run(_cmd_plan(args, llm_client=llm_client))
+    if args.command == "approve-plan":
+        return _cmd_approve_plan(args)
+    if args.command == "script":
+        return asyncio.run(_cmd_script(args, llm_client=llm_client))
+    if args.command == "audit":
+        return _cmd_audit(args)
     parser.print_help()
     return 2
 
