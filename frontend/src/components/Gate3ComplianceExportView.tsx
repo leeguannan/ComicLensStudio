@@ -11,15 +11,19 @@ import {
   Film,
   Loader2,
   Lock,
+  Music,
   PlayCircle,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Unlock,
+  Upload,
+  Volume2,
   XCircle,
 } from "lucide-react";
 import { ApiError, api, subscribeJobEvents } from "../api/client";
 import type {
+  BgmItem,
   ComplianceMetricResult,
   ComplianceStatusResponse,
   JobEvent,
@@ -88,6 +92,15 @@ export default function Gate3ComplianceExportView({ seriesId, projectId, onChang
   const [overrideReason, setOverrideReason] = useState<string>("");
   const [overrideSubmitting, setOverrideSubmitting] = useState<boolean>(false);
 
+  const [bgmItems, setBgmItems] = useState<BgmItem[]>([]);
+  const [bgmOpen, setBgmOpen] = useState<boolean>(false);
+  const [bgmAnalysis, setBgmAnalysis] = useState<string>("");
+  const [bgmDrama, setBgmDrama] = useState<string>("");
+  const [bgmUploading, setBgmUploading] = useState<boolean>(false);
+  const [bgmError, setBgmError] = useState<string>("");
+  const bgmFileRef = useRef<HTMLInputElement | null>(null);
+  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
+
   const [progress, setProgress] = useState<number>(0);
   const [stageText, setStageText] = useState<string>("");
   const abortRefs = useRef<Record<string, AbortController | null>>({});
@@ -131,6 +144,62 @@ export default function Gate3ComplianceExportView({ seriesId, projectId, onChang
   useEffect(() => {
     void load();
   }, [load]);
+
+  const loadBgm = useCallback(async () => {
+    try {
+      const res = await api.listBgm(seriesId);
+      if (!mountedRef.current) return;
+      setBgmItems(res.items ?? []);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setBgmError("BGM 列表加载失败：" + errorText(err));
+    }
+  }, [seriesId]);
+
+  useEffect(() => {
+    void loadBgm();
+  }, [loadBgm]);
+
+  const uploadBgm = useCallback(
+    async (file: File) => {
+      setBgmUploading(true);
+      setBgmError("");
+      try {
+        const uploaded = await api.uploadBgm(seriesId, file);
+        if (!mountedRef.current) return;
+        setBgmItems((current) => {
+          const rest = current.filter((item) => item.relpath !== uploaded.relpath);
+          return [...rest, uploaded].sort((a, b) => a.filename.localeCompare(b.filename));
+        });
+        setNotice(`已上传 BGM：${uploaded.filename}`);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setBgmError("BGM 上传失败：" + errorText(err));
+      } finally {
+        if (mountedRef.current) setBgmUploading(false);
+      }
+    },
+    [seriesId],
+  );
+
+  /** 原地试听：同一时刻只允许一个 BGM 播放。 */
+  const previewBgm = useCallback((item: BgmItem | undefined) => {
+    const audio = bgmAudioRef.current;
+    if (!audio) return;
+    if (!item) {
+      audio.pause();
+      audio.removeAttribute("src");
+      return;
+    }
+    if (audio.getAttribute("src") === item.audio_url && !audio.paused) {
+      audio.pause();
+      return;
+    }
+    audio.src = item.audio_url;
+    void audio.play().catch(() => {
+      if (mountedRef.current) setBgmError("BGM 试听失败，请确认浏览器允许自动播放。");
+    });
+  }, []);
 
   const refreshOutputs = useCallback(async () => {
     try {
@@ -197,7 +266,11 @@ export default function Gate3ComplianceExportView({ seriesId, projectId, onChang
     setProgress(0);
     setStageText("提交渲染任务…");
     try {
-      const job = await api.submitRender(seriesId, projectId, { mode });
+      const job = await api.submitRender(seriesId, projectId, {
+        mode,
+        ...(bgmAnalysis ? { bgm_analysis: bgmAnalysis } : {}),
+        ...(bgmDrama ? { bgm_drama: bgmDrama } : {}),
+      });
       if (mode === "draft") {
         setDraftJob(job);
         setStageText(job.message || "任务已入队");
@@ -361,6 +434,76 @@ export default function Gate3ComplianceExportView({ seriesId, projectId, onChang
             </div>
           ))}
         </div>
+      </section>
+
+      {/* 双声场 BGM 配置（可选） */}
+      <section className="console-panel p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            className="flex items-center gap-2 text-sm font-semibold"
+            onClick={() => setBgmOpen((v) => !v)}
+          >
+            <Music className="h-4 w-4 text-emerald-400" />
+            双声场 BGM 配置（可选）
+            <span className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] font-normal text-console-muted">
+              {bgmOpen ? "收起" : "展开"}
+            </span>
+          </button>
+          <div className="flex items-center gap-2">
+            <input
+              ref={bgmFileRef}
+              type="file"
+              accept=".wav,.mp3,.m4a,.ogg,audio/wav,audio/mpeg,audio/mp4,audio/ogg"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file) void uploadBgm(file);
+              }}
+            />
+            <button
+              type="button"
+              disabled={bgmUploading}
+              className="flex items-center gap-1.5 rounded-md border border-console-line px-3 py-1.5 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"
+              onClick={() => bgmFileRef.current?.click()}
+            >
+              {bgmUploading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Upload className="h-3.5 w-3.5" />
+              )}
+              {bgmUploading ? "上传中…" : "上传新 BGM（WAV / MP3 / M4A / OGG）"}
+            </button>
+          </div>
+        </div>
+
+        {bgmError && (
+          <div className="mt-2 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs text-red-300">
+            {bgmError}
+          </div>
+        )}
+
+        {bgmOpen && (
+          <div className="mt-3 grid gap-3 md:grid-cols-2">
+            <BgmSelect
+              label="分析干声轨（analysis_dry）"
+              value={bgmAnalysis}
+              items={bgmItems}
+              onChange={setBgmAnalysis}
+              onPreview={previewBgm}
+            />
+            <BgmSelect
+              label="戏剧切片轨（drama_clip）"
+              value={bgmDrama}
+              items={bgmItems}
+              onChange={setBgmDrama}
+              onPreview={previewBgm}
+            />
+          </div>
+        )}
+
+        <audio ref={bgmAudioRef} className="hidden" preload="none" />
       </section>
 
       {/* 草稿快审区 */}
@@ -649,6 +792,61 @@ function JobProgress({
         ))}
       </div>
       {failed && job.error && <div className="mt-2 text-xs text-red-300">错误：{job.error}</div>}
+    </div>
+  );
+}
+
+/**
+ * 单个声道的 BGM 选择器：下拉选曲 + 旁侧小喇叭原地试听。
+ */
+function BgmSelect({
+  label,
+  value,
+  items,
+  onChange,
+  onPreview,
+}: {
+  label: string;
+  value: string;
+  items: BgmItem[];
+  onChange: (relpath: string) => void;
+  onPreview: (item: BgmItem | undefined) => void;
+}) {
+  const selected = items.find((item) => item.relpath === value);
+  return (
+    <div className="rounded-lg border border-console-line bg-console-panel-2/40 p-3">
+      <div className="mb-1.5 text-xs font-medium text-slate-200">{label}</div>
+      <div className="flex items-center gap-2">
+        <select
+          className="console-input flex-1 text-sm"
+          value={value}
+          onChange={(event) => {
+            onChange(event.target.value);
+            onPreview(undefined);
+          }}
+        >
+          <option value="">不使用 BGM</option>
+          {items.map((item) => (
+            <option key={item.relpath} value={item.relpath}>
+              {item.filename}（{formatBytes(item.size_bytes)}）
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          title={selected ? `试听 ${selected.filename}` : "请先选择 BGM"}
+          disabled={!selected}
+          className="rounded-md border border-console-line p-2 text-console-muted hover:bg-white/5 hover:text-white disabled:opacity-40"
+          onClick={() => onPreview(selected)}
+        >
+          <Volume2 className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {items.length === 0 && (
+        <div className="mt-1.5 text-[11px] text-console-muted">
+          当前系列还没有 BGM 资产，请先点击右上角上传。
+        </div>
+      )}
     </div>
   );
 }
