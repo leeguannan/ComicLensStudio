@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -193,23 +194,48 @@ def create_app(
     llm_client: Any | None = None,
     tts_client: Any | None = None,
     render_runner: Any | None = None,
+    http_client: Any | None = None,
+    ingest_runner: Any | None = None,
 ) -> FastAPI:
     """Build the FastAPI app rooted at ``workspace_root``.
 
     ``llm_client`` / ``tts_client`` / ``render_runner`` are dependency-injection
     seams for tests (M4-T2 / M4-T3 routes read them from ``app.state``).
+    ``http_client`` / ``ingest_runner`` are the M4.5-T1 seams for the corpus
+    ingest pipeline (directory preview + background ingest jobs).
     """
+    resolved_root = ensure_workspace(workspace_root)
+
+    @asynccontextmanager
+    async def _lifespan(app: FastAPI):  # type: ignore[no-untyped-def]
+        yield
+        runner = getattr(app.state, "ingest_runner", None)
+        if runner is not None and hasattr(runner, "shutdown"):
+            await runner.shutdown()
+
     app = FastAPI(
         title="ComicLens Studio Review Console",
         version=APP_VERSION,
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
+        lifespan=_lifespan,
     )
-    app.state.workspace_root = ensure_workspace(workspace_root)
+    app.state.workspace_root = resolved_root
     app.state.llm_client = llm_client
     app.state.tts_client = tts_client
     app.state.render_runner = render_runner
+    app.state.http_client = http_client
     app.state.config = None
+
+    if ingest_runner is None:
+        from .ingest_runner import IngestJobRunner
+
+        ingest_runner = IngestJobRunner(
+            resolved_root,
+            http_client=http_client,
+            llm_client=llm_client,
+        )
+    app.state.ingest_runner = ingest_runner
 
     origins = [
         item.strip()
@@ -238,11 +264,13 @@ def create_app(
     install_exception_handlers(app)
 
     from .routes.editorial import router as editorial_router
+    from .routes.ingest import router as ingest_router
     from .routes.render import router as render_router
     from .routes.workspace import router as workspace_router
 
     app.include_router(workspace_router)
     app.include_router(editorial_router)
     app.include_router(render_router)
+    app.include_router(ingest_router)
 
     return app
