@@ -376,3 +376,112 @@ export interface RenderJob {
   segment_cache_misses: number;
   events: JobEvent[];
 }
+
+// ---------------------------------------------------------------------------
+// M4.5：语料入库（目录预览 / 远程抓取 / 本地上传 / SSE 进度）
+// ---------------------------------------------------------------------------
+
+export interface CatalogEpisodePreview {
+  episode_no: number;
+  title: string;
+  is_locked: boolean;
+  already_ingested: boolean;
+  ingested_stages: string[];
+}
+
+export interface CatalogPreview {
+  suggested_series_id: string;
+  series_title: string;
+  source_platform: string;
+  source_url: string;
+  episode_count: number;
+  episodes: CatalogEpisodePreview[];
+}
+
+export type IngestJobStatus = "queued" | "running" | "succeeded" | "failed";
+export type IngestStage = "queued" | "s1_crawl" | "s2_segment" | "s3_vision" | "done";
+
+export interface IngestEpisodeResult {
+  episode_no: number;
+  status: "succeeded" | "failed";
+  stages: string[];
+  panels_total: number;
+  valid_panels: number;
+  cache_hits: number;
+  cache_misses: number;
+  vlm_calls: number;
+  images: number;
+  error: string;
+}
+
+export interface IngestEvent {
+  seq: number;
+  type: string;
+  job_id: string;
+  status: IngestJobStatus;
+  stage: IngestStage;
+  progress: number;
+  current_episode: number;
+  message: string;
+  timestamp: string;
+  data?: IngestEpisodeResult;
+}
+
+export interface IngestJob {
+  job_id: string;
+  series_id: string;
+  series_title: string;
+  mode: "remote" | "upload";
+  status: IngestJobStatus;
+  stage: IngestStage;
+  progress: number;
+  current_episode: number;
+  total_episodes: number;
+  succeeded_episodes: number[];
+  failed_episodes: number[];
+  episode_results: IngestEpisodeResult[];
+  total_panels: number;
+  valid_panels: number;
+  cache_hits: number;
+  cache_misses: number;
+  vlm_calls: number;
+  error: string;
+  message: string;
+  vision_model: string;
+  created_at: string;
+  updated_at: string;
+  started_at: string;
+  finished_at: string;
+  events: IngestEvent[];
+}
+
+export interface EpisodeInfo {
+  episode_no: number;
+  title: string;
+  source_url: string;
+  is_locked: boolean;
+  ingested_stages: string[];
+  total_panels: number;
+  valid_panel_count: number;
+  vision_panel_count: number;
+  thumbnail_url: string;
+}
+
+export interface EpisodeListResponse {
+  series_id: string;
+  series_title: string;
+  episode_count: number;
+  episodes: EpisodeInfo[];
+}
+
+export interface BgmItem {
+  filename: string;
+  relpath: string;
+  size_bytes: number;
+  audio_url: string;
+}
+
+export interface BgmListResponse {
+  series_id: string;
+  items: BgmItem[];
+}

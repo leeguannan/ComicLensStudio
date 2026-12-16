@@ -11,6 +11,7 @@ import {
   Clapperboard,
   Film,
   FolderPlus,
+  Import,
   Lock,
   RefreshCw,
   ShieldCheck,
@@ -18,11 +19,16 @@ import {
 } from "lucide-react";
 import { ApiError, api } from "./api/client";
 import CharacterRegistryModal from "./components/CharacterRegistryModal";
+import CorpusIngestModal, {
+  formatEpisodeRange,
+  parseEpisodeRangeText,
+} from "./components/CorpusIngestModal";
 import Gate1PlanView from "./components/Gate1PlanView";
 import Gate2ScriptReviewView from "./components/Gate2ScriptReviewView";
 import Gate3ComplianceExportView from "./components/Gate3ComplianceExportView";
 import type {
   ComplianceStatusResponse,
+  EpisodeInfo,
   ProjectSummary,
   SeriesSummary,
 } from "./types/api";
@@ -58,18 +64,8 @@ const GATE_META: readonly GateMeta[] = [
 ];
 
 function parseEpisodeList(raw: string): number[] | null {
-  const text = raw.trim();
-  if (!text) return null;
-  const parts = text.split(/[,\uFF0C\s]+/).filter(Boolean);
-  const episodes: number[] = [];
-  for (const part of parts) {
-    if (!/^\d+$/.test(part)) return null;
-    const value = Number(part);
-    if (!Number.isInteger(value) || value < 1) return null;
-    if (!episodes.includes(value)) episodes.push(value);
-  }
-  episodes.sort((a, b) => a - b);
-  return episodes.length > 0 ? episodes : null;
+  // 支持 1-5 / 1-3,5 / 1, 2, 3 三种写法。
+  return parseEpisodeRangeText(raw);
 }
 
 function errorText(error: unknown): string {
@@ -97,6 +93,9 @@ export default function App() {
   const [creating, setCreating] = useState<boolean>(false);
 
   const [characterModalOpen, setCharacterModalOpen] = useState<boolean>(false);
+  const [ingestModalOpen, setIngestModalOpen] = useState<boolean>(false);
+  const [ingestMode, setIngestMode] = useState<"new" | "incremental">("new");
+  const [seriesEpisodes, setSeriesEpisodes] = useState<EpisodeInfo[]>([]);
 
   const selectedSeries = useMemo(
     () => seriesList.find((item) => item.series_id === selectedSeriesId) ?? null,
@@ -129,6 +128,26 @@ export default function App() {
   useEffect(() => {
     void loadSeries();
   }, [loadSeries]);
+
+  // 当前系列已入库话次：用于新建项目输入框下方的快捷 chips 与增量入库的来源 URL 预填。
+  useEffect(() => {
+    if (!selectedSeriesId) {
+      setSeriesEpisodes([]);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listEpisodes(selectedSeriesId)
+      .then((data) => {
+        if (!cancelled) setSeriesEpisodes(data.episodes);
+      })
+      .catch(() => {
+        if (!cancelled) setSeriesEpisodes([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSeriesId]);
 
   useEffect(() => {
     if (!selectedSeries) {
@@ -244,6 +263,18 @@ export default function App() {
         </div>
 
         <div className="flex-1 overflow-y-auto px-3 pb-4">
+          <button
+            type="button"
+            className="mb-3 flex w-full items-center justify-center gap-2 rounded-md bg-indigo-500 px-3 py-2 text-sm font-medium text-white shadow-sm shadow-indigo-900/40 transition hover:bg-indigo-400"
+            onClick={() => {
+              setIngestMode("new");
+              setIngestModalOpen(true);
+            }}
+          >
+            <Import className="h-4 w-4" />
+            导入漫画
+          </button>
+
           <div className="mb-1 flex items-center justify-between px-1">
             <span className="text-xs font-medium text-console-muted">系列</span>
             <button
@@ -284,6 +315,20 @@ export default function App() {
           </div>
 
           {selectedSeries && (
+            <button
+              type="button"
+              className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1.5 text-[11px] text-emerald-200 hover:bg-emerald-500/20"
+              onClick={() => {
+                setIngestMode("incremental");
+                setIngestModalOpen(true);
+              }}
+            >
+              <Import className="h-3.5 w-3.5" />
+              为「{selectedSeries.series_title || selectedSeries.series_id}」增量入库新话次
+            </button>
+          )}
+
+          {selectedSeries && (
             <>
               <div className="mb-1 mt-4 flex items-center justify-between px-1">
                 <span className="text-xs font-medium text-console-muted">项目</span>
@@ -307,10 +352,25 @@ export default function App() {
                   />
                   <input
                     className="console-input w-full"
-                    placeholder="话次，如 1,2,3"
+                    placeholder="话次，如 1-5 或 1,2,3"
                     value={newEpisodes}
                     onChange={(event) => setNewEpisodes(event.target.value)}
                   />
+                  {seriesEpisodes.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {seriesEpisodes.map((item) => (
+                        <button
+                          key={item.episode_no}
+                          type="button"
+                          title={`第 ${item.episode_no} 话${item.title ? " · " + item.title : ""}`}
+                          className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-console-muted hover:bg-indigo-500/25 hover:text-white"
+                          onClick={() => setNewEpisodes(formatEpisodeRange([item.episode_no]))}
+                        >
+                          第{item.episode_no}话
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <button
                     type="button"
                     disabled={creating}
@@ -480,7 +540,28 @@ export default function App() {
 
         <div className="flex-1 overflow-y-auto px-5 py-4">
           {!selectedSeriesId ? (
-            <EmptyState text="工作区里还没有已入库的系列。请先在 CLI 执行 comiclens ingest 导入语料。" />
+            <div className="console-panel mx-auto max-w-xl p-6">
+              <h2 className="text-base font-semibold">导入你的第一部漫画</h2>
+              <p className="mt-2 text-sm text-console-muted">
+                全流程零命令行：粘贴作品目录 URL 或上传本话长图，系统会自动抓图、切分镜、识图并写入语料库。
+              </p>
+              <ol className="mt-4 space-y-2 text-sm text-console-muted">
+                <li>1. 点击「导入漫画」，粘贴 WEBTOON / Naver 作品目录 URL 并解析目录；</li>
+                <li>2. 或切换到「本地上传」，拖入 .zip 压缩包（按 ep_001/ 分话）或单话多张长图；</li>
+                <li>3. 入库完成后一键用这些话次新建选题项目，进入 3 卡点审核流。</li>
+              </ol>
+              <button
+                type="button"
+                className="mt-4 flex items-center gap-2 rounded-md bg-indigo-500 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-400"
+                onClick={() => {
+                  setIngestMode("new");
+                  setIngestModalOpen(true);
+                }}
+              >
+                <Import className="h-4 w-4" />
+                导入漫画
+              </button>
+            </div>
           ) : !selectedProjectId ? (
             <EmptyState text="当前系列还没有项目。点击左侧「新建」创建一个 deep_commentary 项目开始。" />
           ) : (
@@ -523,6 +604,26 @@ export default function App() {
         open={characterModalOpen}
         onClose={() => setCharacterModalOpen(false)}
         onSaved={() => void loadSeries(selectedSeriesId)}
+      />
+
+      <CorpusIngestModal
+        open={ingestModalOpen}
+        initialMode={ingestMode}
+        seriesId={selectedSeriesId || undefined}
+        seriesTitle={selectedSeries?.series_title}
+        sourceUrl={seriesEpisodes[0]?.source_url}
+        onClose={() => setIngestModalOpen(false)}
+        onIngested={(seriesId) => {
+          void loadSeries(seriesId);
+        }}
+        onCreateProject={(seriesId, episodes) => {
+          setSelectedSeriesId(seriesId);
+          setSelectedProjectId("");
+          setNewEpisodes(formatEpisodeRange(episodes));
+          setShowNewProject(true);
+          setIngestModalOpen(false);
+          void loadSeries(seriesId);
+        }}
       />
     </div>
   );

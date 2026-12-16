@@ -4,11 +4,17 @@
 
 import type {
   ApprovePlanRequest,
+  BgmListResponse,
+  BgmItem,
+  CatalogPreview,
   CharacterRegistry,
   ComplianceStatusResponse,
   EditorialPlan,
+  EpisodeListResponse,
   FocusedReviewCard,
   HitlStats,
+  IngestEvent,
+  IngestJob,
   JobEvent,
   OutputsResponse,
   PlanResponse,
@@ -50,7 +56,8 @@ async function parseError(response: Response): Promise<ApiError> {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
-  if (init?.body !== undefined && !headers.has("Content-Type")) {
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
+  if (init?.body !== undefined && !isFormData && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   const response = await fetch(path, { ...init, headers });
@@ -191,6 +198,68 @@ export const api = {
     request(
       `/api/projects/${encodeURIComponent(seriesId)}/${encodeURIComponent(projectId)}/outputs`,
     ),
+
+  // -------------------------------------------------------------------------
+  // M4.5：语料入库 / 剧集清单 / BGM 资产
+  // -------------------------------------------------------------------------
+
+  previewCatalog: (payload: {
+    source_url: string;
+    series_id?: string;
+    series_title?: string;
+  }): Promise<CatalogPreview> =>
+    request("/api/corpus/catalog/preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  startRemoteIngest: (payload: {
+    series_id: string;
+    series_title?: string;
+    source_url?: string;
+    episodes: string;
+    vision_model?: string;
+  }): Promise<{ job_id: string; status: string; snapshot: IngestJob }> =>
+    request("/api/corpus/ingest/remote", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  uploadLocalIngest: (payload: {
+    series_id: string;
+    series_title?: string;
+    upload_mode: "zip" | "images";
+    episode_no?: number;
+    files: File[];
+  }): Promise<{ job_id: string; status: string; episodes: number[]; snapshot: IngestJob }> => {
+    const form = new FormData();
+    form.set("series_id", payload.series_id);
+    if (payload.series_title) form.set("series_title", payload.series_title);
+    form.set("upload_mode", payload.upload_mode);
+    if (payload.episode_no !== undefined) {
+      form.set("episode_no", String(payload.episode_no));
+    }
+    payload.files.forEach((file) => form.append("files", file, file.name));
+    return request("/api/corpus/ingest/upload", { method: "POST", body: form });
+  },
+
+  getIngestJob: (jobId: string): Promise<IngestJob> =>
+    request(`/api/ingest-jobs/${encodeURIComponent(jobId)}`),
+
+  listEpisodes: (seriesId: string): Promise<EpisodeListResponse> =>
+    request(`/api/series/${encodeURIComponent(seriesId)}/episodes`),
+
+  listBgm: (seriesId: string): Promise<BgmListResponse> =>
+    request(`/api/series/${encodeURIComponent(seriesId)}/bgm`),
+
+  uploadBgm: (seriesId: string, file: File): Promise<BgmItem> => {
+    const form = new FormData();
+    form.set("file", file, file.name);
+    return request(`/api/series/${encodeURIComponent(seriesId)}/bgm/upload`, {
+      method: "POST",
+      body: form,
+    });
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -204,11 +273,25 @@ export interface SseSubscribeOptions {
   signal?: AbortSignal;
 }
 
+export interface IngestSseSubscribeOptions {
+  onEvent: (event: IngestEvent) => void;
+  onError?: (error: Error) => void;
+  onClose?: () => void;
+  signal?: AbortSignal;
+}
+
 /**
- * 订阅 /api/jobs/{jobId}/events 的 SSE 流。
- * 返回一个 AbortController 供调用方取消订阅；流关闭/终态时自动结束。
+ * 通用的 SSE 订阅：按 ``\n\n`` 切帧，解析 ``event:`` 与 ``data:`` 行。
  */
-export function subscribeJobEvents(jobId: string, options: SseSubscribeOptions): AbortController {
+function subscribeSse<T>(
+  path: string,
+  options: {
+    onEvent: (event: T) => void;
+    onError?: (error: Error) => void;
+    onClose?: () => void;
+    signal?: AbortSignal;
+  },
+): AbortController {
   const controller = new AbortController();
   const { onEvent, onError, onClose, signal } = options;
 
@@ -219,7 +302,7 @@ export function subscribeJobEvents(jobId: string, options: SseSubscribeOptions):
 
   void (async () => {
     try {
-      const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/events`, {
+      const response = await fetch(path, {
         headers: { Accept: "text/event-stream" },
         signal: controller.signal,
       });
@@ -240,7 +323,7 @@ export function subscribeJobEvents(jobId: string, options: SseSubscribeOptions):
         const raw = dataLines.join("\n");
         dataLines = [];
         try {
-          const parsed = JSON.parse(raw) as JobEvent;
+          const parsed = JSON.parse(raw) as T & { type?: string };
           if (!parsed.type) parsed.type = eventType;
           onEvent(parsed);
         } catch {
@@ -279,6 +362,27 @@ export function subscribeJobEvents(jobId: string, options: SseSubscribeOptions):
   })();
 
   return controller;
+}
+
+/**
+ * 订阅 /api/jobs/{jobId}/events 的 SSE 流。
+ * 返回一个 AbortController 供调用方取消订阅；流关闭/终态时自动结束。
+ */
+export function subscribeJobEvents(jobId: string, options: SseSubscribeOptions): AbortController {
+  return subscribeSse<JobEvent>(`/api/jobs/${encodeURIComponent(jobId)}/events`, options);
+}
+
+/**
+ * 订阅 /api/ingest-jobs/{jobId}/events 的入库进度 SSE 流。
+ */
+export function subscribeIngestJobEvents(
+  jobId: string,
+  options: IngestSseSubscribeOptions,
+): AbortController {
+  return subscribeSse<IngestEvent>(
+    `/api/ingest-jobs/${encodeURIComponent(jobId)}/events`,
+    options,
+  );
 }
 
 export type { FocusedReviewCard, HitlStats };
