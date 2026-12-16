@@ -17,7 +17,8 @@ from urllib.parse import unquote
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 APP_VERSION = "0.1.0"
@@ -188,6 +189,55 @@ def install_exception_handlers(app: FastAPI) -> None:
         )
 
 
+def _repo_frontend_dist() -> Path:
+    """Return the repository default frontend build directory."""
+    return Path(__file__).resolve().parents[4] / "frontend" / "dist"
+
+
+def resolve_frontend_dist(frontend_dist: str | Path | None = None) -> Path | None:
+    """Resolve the frontend build directory.
+
+    Priority: explicit argument → ``CLS_FRONTEND_DIST`` → repository default
+    ``frontend/dist``. Returns ``None`` when the candidate does not exist or
+    does not contain ``index.html`` (i.e. the frontend was never built).
+    """
+    if frontend_dist is not None:
+        candidate = Path(frontend_dist)
+    elif os.environ.get("CLS_FRONTEND_DIST"):
+        candidate = Path(os.environ["CLS_FRONTEND_DIST"])
+    else:
+        candidate = _repo_frontend_dist()
+    try:
+        resolved = candidate.expanduser().resolve()
+    except OSError:  # pragma: no cover - defensive
+        return None
+    if not (resolved / "index.html").is_file():
+        return None
+    return resolved
+
+
+def _mount_frontend(app: FastAPI, dist_dir: Path) -> None:
+    """Mount the built frontend: ``/assets`` static files + SPA history fallback."""
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+    index_file = dist_dir / "index.html"
+
+    @app.get("/{spa_path:path}", include_in_schema=False)
+    async def _spa_fallback(spa_path: str) -> FileResponse:
+        """Serve files from the build; unknown routes fall back to index.html."""
+        if spa_path == "api" or spa_path.startswith("api/"):
+            raise StarletteHTTPException(status_code=404, detail="接口不存在")
+        candidate = (dist_dir / spa_path).resolve()
+        try:
+            candidate.relative_to(dist_dir)
+        except ValueError:
+            candidate = index_file
+        if candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(index_file)
+
+
 def create_app(
     workspace_root: str | Path | None = None,
     *,
@@ -196,6 +246,7 @@ def create_app(
     render_runner: Any | None = None,
     http_client: Any | None = None,
     ingest_runner: Any | None = None,
+    frontend_dist: str | Path | None = None,
 ) -> FastAPI:
     """Build the FastAPI app rooted at ``workspace_root``.
 
@@ -203,6 +254,8 @@ def create_app(
     seams for tests (M4-T2 / M4-T3 routes read them from ``app.state``).
     ``http_client`` / ``ingest_runner`` are the M4.5-T1 seams for the corpus
     ingest pipeline (directory preview + background ingest jobs).
+    ``frontend_dist`` points at a built frontend (``frontend/dist``); when it is
+    absent the API-only behaviour is preserved 100%.
     """
     resolved_root = ensure_workspace(workspace_root)
 
@@ -272,5 +325,10 @@ def create_app(
     app.include_router(editorial_router)
     app.include_router(render_router)
     app.include_router(ingest_router)
+
+    resolved_frontend = resolve_frontend_dist(frontend_dist)
+    app.state.frontend_dist = resolved_frontend
+    if resolved_frontend is not None:
+        _mount_frontend(app, resolved_frontend)
 
     return app
