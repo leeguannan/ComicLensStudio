@@ -3,16 +3,29 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { Plus, RotateCcw, Save, Trash2, X } from "lucide-react";
+import {
+  Loader2,
+  Play,
+  Plus,
+  RotateCcw,
+  Save,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+} from "lucide-react";
 import { ApiError, api } from "../api/client";
 import type {
   CharacterRegistry,
   CharacterVoiceEntry,
+  DiscoveredCharacter,
   Gender,
+  VoicesResponse,
 } from "../types/api";
 
 interface Props {
   seriesId: string;
+  seriesTitle?: string;
   open: boolean;
   onClose: () => void;
   onSaved?: (registry: CharacterRegistry) => void;
@@ -47,7 +60,21 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
-export default function CharacterRegistryModal({ seriesId, open, onClose, onSaved }: Props) {
+function voiceOptionLabel(voiceId: string, voices: VoicesResponse | null): string {
+  if (!voices) return voiceId || "未选择音色";
+  const found = voices.voices.find((item) => item.voice_id === voiceId);
+  return found ? `${found.label}` : voiceId ? `自定义：${voiceId}` : "未选择音色";
+}
+
+const CUSTOM_VOICE = "__custom__";
+
+export default function CharacterRegistryModal({
+  seriesId,
+  seriesTitle,
+  open,
+  onClose,
+  onSaved,
+}: Props) {
   const [registry, setRegistry] = useState<CharacterRegistry>(emptyRegistry(seriesId));
   const [loading, setLoading] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
@@ -55,11 +82,34 @@ export default function CharacterRegistryModal({ seriesId, open, onClose, onSave
   const [savedFlag, setSavedFlag] = useState<boolean>(false);
   const [newWord, setNewWord] = useState<string>("");
   const [newReading, setNewReading] = useState<string>("");
+  const [voices, setVoices] = useState<VoicesResponse | null>(null);
+  const [discovered, setDiscovered] = useState<DiscoveredCharacter[]>([]);
+  const [discovering, setDiscovering] = useState<boolean>(false);
+  const [discoverNotice, setDiscoverNotice] = useState<string>("");
+  /** 旁白 / 角色行切换为自定义 voice_id 输入框的标记。 */
+  const [customVoiceKeys, setCustomVoiceKeys] = useState<Record<string, boolean>>({});
+  const [previewKey, setPreviewKey] = useState<string>("");
+  const [previewLoadingKey, setPreviewLoadingKey] = useState<string>("");
+  const [previewError, setPreviewError] = useState<string>("");
+  const [audioRef] = useState<{ current: HTMLAudioElement | null }>({ current: null });
+
+  const stopPreview = useCallback(() => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.onended = null;
+      audioRef.current = null;
+    }
+    setPreviewKey("");
+    setPreviewLoadingKey("");
+  }, [audioRef]);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
     setSavedFlag(false);
+    setDiscovered([]);
+    setDiscoverNotice("");
+    setPreviewError("");
     try {
       const data = await api.getCharacters(seriesId);
       setRegistry({ ...emptyRegistry(seriesId), ...data, series_id: seriesId });
@@ -69,11 +119,35 @@ export default function CharacterRegistryModal({ seriesId, open, onClose, onSave
     } finally {
       setLoading(false);
     }
+    // 音色目录为可选增强：老后端未提供 /api/voices 时回退为裸 voice_id 输入。
+    try {
+      const catalog = await api.getVoices();
+      setVoices(catalog);
+    } catch {
+      setVoices(null);
+    }
   }, [seriesId]);
 
   useEffect(() => {
     if (open && seriesId) void load();
   }, [open, seriesId, load]);
+
+  useEffect(() => {
+    if (!open) {
+      stopPreview();
+      setCustomVoiceKeys({});
+    }
+  }, [open, stopPreview]);
+
+  useEffect(
+    () => () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+    },
+    [audioRef],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -144,20 +218,101 @@ export default function CharacterRegistryModal({ seriesId, open, onClose, onSave
     setSavedFlag(false);
   };
 
+  const handleDiscover = async () => {
+    setDiscovering(true);
+    setError("");
+    setDiscoverNotice("");
+    setSavedFlag(false);
+    try {
+      const result = await api.discoverCharacters(seriesId, true);
+      if (result.registry) {
+        setRegistry({ ...emptyRegistry(seriesId), ...result.registry, series_id: seriesId });
+        onSaved?.(result.registry);
+      } else {
+        const fresh = await api.getCharacters(seriesId);
+        setRegistry({ ...emptyRegistry(seriesId), ...fresh, series_id: seriesId });
+        onSaved?.(fresh);
+      }
+      const list = result.discovered ?? [];
+      setDiscovered(list);
+      setDiscoverNotice(
+        `已从本漫已入库话次识别 ` +
+          `${result.total_discovered ?? list.length} 个角色，` +
+          `其中新增 ${result.added_count ?? 0} 个；已有角色的音色配置保持不变。`,
+      );
+    } catch (err) {
+      setError("自动识别角色失败：" + errorText(err));
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const handlePreview = async (
+    key: string,
+    voiceId: string,
+    options: { text?: string; speed?: number; pitch?: number },
+  ) => {
+    if (previewKey === key) {
+      stopPreview();
+      return;
+    }
+    stopPreview();
+    if (!voiceId.trim()) {
+      setPreviewError("请先选择音色再试听");
+      return;
+    }
+    setPreviewError("");
+    setPreviewLoadingKey(key);
+    try {
+      const result = await api.previewVoice({
+        voice_id: voiceId.trim(),
+        text: options.text && options.text.trim() ? options.text.trim() : undefined,
+        speed: options.speed,
+        pitch: options.pitch,
+        series_id: seriesId,
+      });
+      const audio = new Audio(result.audio_url);
+      audioRef.current = audio;
+      audio.onended = () => {
+        if (audioRef.current === audio) {
+          audioRef.current = null;
+          setPreviewKey("");
+        }
+      };
+      setPreviewKey(key);
+      await audio.play().catch(() => {
+        setPreviewKey("");
+        setPreviewError("浏览器未能播放试听音频，请检查自动播放权限或稍后重试");
+      });
+    } catch (err) {
+      setPreviewKey("");
+      setPreviewError("试听失败：" + errorText(err));
+    } finally {
+      setPreviewLoadingKey("");
+    }
+  };
+
   const save = async () => {
     setSaving(true);
     setError("");
     try {
       const payload: CharacterRegistry = {
-        ...registry,
+        // 只提交契约锁定字段：后端 CharacterRegistry 为 extra="forbid"，
+        // 不能把 series_title / unregistered_count 等只读提示字段写回。
+        schema_version: registry.schema_version || "1.0",
         series_id: seriesId,
+        narrator_voice_id: registry.narrator_voice_id,
         characters: registry.characters.map((item) => ({
-          ...item,
           character_id: item.character_id.trim(),
           canonical_name: item.canonical_name.trim(),
           aliases: item.aliases.map((alias) => alias.trim()).filter(Boolean),
+          gender: item.gender,
+          visual_notes: item.visual_notes,
           voice_id: item.voice_id.trim(),
+          default_speed: item.default_speed ?? 1.0,
+          default_pitch: item.default_pitch ?? 0,
         })),
+        pronunciation_overrides: registry.pronunciation_overrides,
       };
       if (payload.characters.some((item) => !item.character_id || !item.canonical_name)) {
         setError("角色的 character_id 与 canonical_name 不能为空");
@@ -184,9 +339,11 @@ export default function CharacterRegistryModal({ seriesId, open, onClose, onSave
       <div className="console-panel flex max-h-[88vh] w-full max-w-3xl flex-col">
         <div className="flex items-center justify-between border-b border-console-line px-5 py-3">
           <div>
-            <h2 className="text-base font-semibold">角色与音色注册表</h2>
+            <h2 className="text-base font-semibold">
+              《{seriesTitle || registry.series_title || seriesId}》角色与配音
+            </h2>
             <p className="text-xs text-console-muted">
-              系列 {seriesId} · 多音色路由与多音字读音（只保存在角色表）
+              仅作用于当前漫画《{seriesTitle || registry.series_title || seriesId}》，不同漫画各自独立配置
             </p>
           </div>
           <button
@@ -210,17 +367,102 @@ export default function CharacterRegistryModal({ seriesId, open, onClose, onSave
             <div className="py-8 text-center text-sm text-console-muted">加载中…</div>
           ) : (
             <>
+              <div className="rounded-lg border border-indigo-500/40 bg-indigo-500/10 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={discovering}
+                    className="flex items-center gap-1.5 rounded-md bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-400 disabled:opacity-50"
+                    onClick={() => void handleDiscover()}
+                  >
+                    {discovering ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {discovering ? "正在识别本漫角色…" : "从本漫已入库话次自动识别角色"}
+                  </button>
+                  <span className="text-[11px] text-indigo-200/80">
+                    扫描本漫已识图对话框台词，自动补齐出场角色；不会覆盖你已保存的音色设置。
+                  </span>
+                </div>
+                {discoverNotice && (
+                  <div className="mt-2 text-[11px] text-emerald-200">{discoverNotice}</div>
+                )}
+                {discovered.length > 0 && (
+                  <div className="mt-2 grid gap-1.5 sm:grid-cols-2">
+                    {discovered.map((item) => (
+                      <div
+                        key={item.canonical_name}
+                        className="rounded border border-console-line/70 bg-black/20 px-2 py-1.5 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-slate-100">{item.canonical_name}</span>
+                          <span className="text-console-muted">
+                            出现 {item.appearances} 次 · 第 {item.episodes.join("、")} 话
+                            {item.already_registered ? " · 已在角色表" : ""}
+                          </span>
+                        </div>
+                        {item.sample_lines.length > 0 && (
+                          <div className="mt-1 line-clamp-2 text-slate-400">
+                            “{item.sample_lines.join("” / “")}”
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {registry.characters.length === 0 && (registry.unregistered_count ?? 0) > 0 && (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  本漫已入库语料中发现 {(registry.unregistered_count ?? 0)} 位新出场角色尚未加入角色表，
+                  点击上方「从本漫已入库话次自动识别角色」即可一键补齐。
+                </div>
+              )}
+              {previewError && (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  {previewError}
+                </div>
+              )}
               <div>
-                <label className="mb-1 block text-xs text-console-muted">旁白音色 voice_id</label>
-                <input
-                  className="console-input w-full"
-                  value={registry.narrator_voice_id}
-                  onChange={(event) => {
-                    setRegistry((current) => ({ ...current, narrator_voice_id: event.target.value }));
-                    setSavedFlag(false);
-                  }}
-                  placeholder="Chinese (Mandarin)_Radio_Host"
-                />
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="block text-xs text-console-muted">
+                    旁白音色{voices ? "（中文音色选单）" : " voice_id"}
+                  </label>
+                  {voices && (
+                    <span className="text-[10px] text-console-muted">
+                      共 {voices.voices.length} 个 MiniMax 系统音色 · 默认旁白{" "}
+                      {voiceOptionLabel(voices.default_narrator_voice_id, voices)}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <VoiceSelect
+                      value={registry.narrator_voice_id}
+                      voices={voices}
+                      custom={!!customVoiceKeys["narrator"]}
+                      onToggleCustom={(custom) =>
+                        setCustomVoiceKeys((current) => ({ ...current, narrator: custom }))
+                      }
+                      onChange={(voiceId) => {
+                        setRegistry((current) => ({ ...current, narrator_voice_id: voiceId }));
+                        setSavedFlag(false);
+                      }}
+                      placeholder="Chinese (Mandarin)_Radio_Host"
+                    />
+                  </div>
+                  <VoicePlayButton
+                    active={previewKey === "narrator"}
+                    loading={previewLoadingKey === "narrator"}
+                    disabled={!registry.narrator_voice_id}
+                    onClick={() =>
+                      void handlePreview("narrator", registry.narrator_voice_id, {
+                        text: "你好，这是当前旁白的配音音色试听效果。",
+                      })
+                    }
+                  />
+                </div>
               </div>
 
               <div>
@@ -237,7 +479,7 @@ export default function CharacterRegistryModal({ seriesId, open, onClose, onSave
                 </div>
                 {registry.characters.length === 0 && (
                   <div className="rounded-md border border-dashed border-console-line px-3 py-4 text-center text-xs text-console-muted">
-                    还没有角色。添加角色后可为切片轨指定专属音色。
+                    还没有角色。可点击上方「从本漫已入库话次自动识别角色」一键补齐，或手动添加角色后为切片轨指定专属音色。
                   </div>
                 )}
                 <div className="space-y-3">
@@ -278,15 +520,39 @@ export default function CharacterRegistryModal({ seriesId, open, onClose, onSave
                             <option value="female">female 女</option>
                           </select>
                         </Field>
-                        <Field label="voice_id">
-                          <input
-                            className="console-input w-full"
-                            value={character.voice_id}
-                            onChange={(event) =>
-                              updateCharacter(index, { voice_id: event.target.value })
-                            }
-                            placeholder="留空自动路由"
-                          />
+                        <Field label="音色 voice_id">
+                          <div className="flex items-start gap-1">
+                            <div className="min-w-0 flex-1">
+                              <VoiceSelect
+                                value={character.voice_id}
+                                voices={voices}
+                                custom={!!customVoiceKeys[`char-${index}`]}
+                                onToggleCustom={(custom) =>
+                                  setCustomVoiceKeys((current) => ({
+                                    ...current,
+                                    [`char-${index}`]: custom,
+                                  }))
+                                }
+                                onChange={(voiceId) => {
+                                  updateCharacter(index, { voice_id: voiceId });
+                                  stopPreview();
+                                }}
+                                placeholder="留空自动路由"
+                              />
+                            </div>
+                            <VoicePlayButton
+                              active={previewKey === `char-${index}`}
+                              loading={previewLoadingKey === `char-${index}`}
+                              disabled={!character.voice_id}
+                              onClick={() =>
+                                void handlePreview(`char-${index}`, character.voice_id, {
+                                  text: `你好，这是${character.canonical_name || "当前角色"}的配音音色试听效果。`,
+                                  speed: character.default_speed,
+                                  pitch: character.default_pitch,
+                                })
+                              }
+                            />
+                          </div>
                         </Field>
                       </div>
                       <div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">
@@ -434,5 +700,128 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
       <label className="mb-0.5 block text-[11px] text-console-muted">{label}</label>
       {children}
     </div>
+  );
+}
+
+interface VoiceSelectProps {
+  value: string;
+  voices: VoicesResponse | null;
+  custom: boolean;
+  onToggleCustom: (custom: boolean) => void;
+  onChange: (voiceId: string) => void;
+  placeholder?: string;
+}
+
+/** 中文音色选单：按 推荐旁白 / 男声 / 女声 分组；目录缺失时退化为裸输入框。 */
+function VoiceSelect({
+  value,
+  voices,
+  custom,
+  onToggleCustom,
+  onChange,
+  placeholder,
+}: VoiceSelectProps) {
+  if (!voices) {
+    return (
+      <input
+        className="console-input w-full"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder ?? "留空自动路由"}
+      />
+    );
+  }
+  const known = voices.voices.some((item) => item.voice_id === value);
+  if (custom || (value !== "" && !known)) {
+    return (
+      <div className="space-y-1">
+        <div className="flex items-center gap-1.5">
+          <input
+            className="console-input min-w-0 flex-1"
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+            placeholder="输入自定义 voice_id（MiniMax 合法音色 ID）"
+          />
+          <button
+            type="button"
+            className="shrink-0 rounded border border-console-line px-2 py-1 text-[11px] text-console-muted hover:bg-white/5 hover:text-white"
+            onClick={() => onToggleCustom(false)}
+          >
+            返回选单
+          </button>
+        </div>
+      </div>
+    );
+  }
+  const narrator = voices.voices.filter((item) => item.recommended_for_narrator);
+  const male = voices.voices.filter(
+    (item) => !item.recommended_for_narrator && item.gender === "male",
+  );
+  const female = voices.voices.filter(
+    (item) => !item.recommended_for_narrator && item.gender === "female",
+  );
+  const others = voices.voices.filter(
+    (item) => !item.recommended_for_narrator && item.gender !== "male" && item.gender !== "female",
+  );
+  const renderOptions = (items: typeof voices.voices) =>
+    items.map((item) => (
+      <option key={item.voice_id} value={item.voice_id}>
+        {item.label}
+        {item.recommended_for_narrator ? "（推荐旁白）" : ""}
+      </option>
+    ));
+  return (
+    <select
+      className="console-input w-full"
+      value={value}
+      onChange={(event) => {
+        if (event.target.value === CUSTOM_VOICE) {
+          onToggleCustom(true);
+          return;
+        }
+        onChange(event.target.value);
+      }}
+    >
+      <option value="">未选择（留空自动路由）</option>
+      {narrator.length > 0 && <optgroup label="推荐旁白">{renderOptions(narrator)}</optgroup>}
+      {male.length > 0 && <optgroup label="男声">{renderOptions(male)}</optgroup>}
+      {female.length > 0 && <optgroup label="女声">{renderOptions(female)}</optgroup>}
+      {others.length > 0 && <optgroup label="其他">{renderOptions(others)}</optgroup>}
+      <option value={CUSTOM_VOICE}>自定义 voice_id…</option>
+    </select>
+  );
+}
+
+interface VoicePlayButtonProps {
+  active: boolean;
+  loading: boolean;
+  onClick: () => void;
+  disabled?: boolean;
+}
+
+function VoicePlayButton({ active, loading, onClick, disabled }: VoicePlayButtonProps) {
+  return (
+    <button
+      type="button"
+      disabled={disabled || loading}
+      className={
+        "flex shrink-0 items-center gap-1 rounded border px-2 py-1.5 text-[11px] transition disabled:opacity-50 " +
+        (active
+          ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-100"
+          : "border-console-line text-slate-200 hover:bg-white/5")
+      }
+      onClick={onClick}
+      title={active ? "停止试听" : "试听该音色"}
+      aria-label={active ? "停止试听" : "试听该音色"}
+    >
+      {loading ? (
+        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+      ) : active ? (
+        <Square className="h-3.5 w-3.5" />
+      ) : (
+        <Play className="h-3.5 w-3.5" />
+      )}
+      {loading ? "合成中" : active ? "停止" : "试听"}
+    </button>
   );
 }

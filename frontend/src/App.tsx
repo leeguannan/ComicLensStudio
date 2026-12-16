@@ -27,8 +27,10 @@ import Gate1PlanView from "./components/Gate1PlanView";
 import Gate2ScriptReviewView from "./components/Gate2ScriptReviewView";
 import Gate3ComplianceExportView from "./components/Gate3ComplianceExportView";
 import type {
+  CharacterRegistry,
   ComplianceStatusResponse,
   EpisodeInfo,
+  IngestJob,
   ProjectSummary,
   SeriesSummary,
 } from "./types/api";
@@ -74,6 +76,16 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
+function episodeIngestStatus(item: EpisodeInfo): "ready" | "partial" | "none" {
+  if (item.ingest_status) return item.ingest_status;
+  // 兼容旧后端：两阶段产物齐备才视为 ready，只有其一为 partial。
+  if (item.vision_panel_count > 0 && item.total_panels > 0) return "ready";
+  if (item.vision_panel_count > 0 || item.total_panels > 0 || item.ingested_stages.length > 0) {
+    return "partial";
+  }
+  return "none";
+}
+
 export default function App() {
   const [seriesList, setSeriesList] = useState<SeriesSummary[]>([]);
   const [seriesLoading, setSeriesLoading] = useState(true);
@@ -93,9 +105,13 @@ export default function App() {
   const [creating, setCreating] = useState<boolean>(false);
 
   const [characterModalOpen, setCharacterModalOpen] = useState<boolean>(false);
+  const [characterHint, setCharacterHint] = useState<number>(0);
   const [ingestModalOpen, setIngestModalOpen] = useState<boolean>(false);
   const [ingestMode, setIngestMode] = useState<"new" | "incremental">("new");
   const [seriesEpisodes, setSeriesEpisodes] = useState<EpisodeInfo[]>([]);
+  const [newEpisodeTab, setNewEpisodeTab] = useState<"ready" | "all">("ready");
+  const [activeIngest, setActiveIngest] = useState<IngestJob | null>(null);
+  const [resumeIngestJobId, setResumeIngestJobId] = useState<string>("");
 
   const selectedSeries = useMemo(
     () => seriesList.find((item) => item.series_id === selectedSeriesId) ?? null,
@@ -105,6 +121,22 @@ export default function App() {
     () =>
       selectedSeries?.projects.find((item) => item.project_id === selectedProjectId) ?? null,
     [selectedSeries, selectedProjectId],
+  );
+  const selectedEpisodeNumbers = useMemo(
+    () => parseEpisodeRangeText(newEpisodes) ?? [],
+    [newEpisodes],
+  );
+  const selectedSeriesReadyCount = useMemo(() => {
+    if (selectedSeries?.ingested_count !== undefined) return selectedSeries.ingested_count;
+    return selectedSeries?.ingested_episodes.length ?? 0;
+  }, [selectedSeries]);
+  const readyEpisodes = useMemo(
+    () => seriesEpisodes.filter((item) => episodeIngestStatus(item) === "ready"),
+    [seriesEpisodes],
+  );
+  const partialEpisodeCount = useMemo(
+    () => seriesEpisodes.filter((item) => episodeIngestStatus(item) === "partial").length,
+    [seriesEpisodes],
   );
 
   const loadSeries = useCallback(async (preferSeriesId?: string) => {
@@ -133,13 +165,17 @@ export default function App() {
   useEffect(() => {
     if (!selectedSeriesId) {
       setSeriesEpisodes([]);
+      setActiveIngest(null);
       return;
     }
     let cancelled = false;
     void api
       .listEpisodes(selectedSeriesId)
       .then((data) => {
-        if (!cancelled) setSeriesEpisodes(data.episodes);
+        if (!cancelled) {
+          setSeriesEpisodes(data.episodes);
+          if ((data.ready_count ?? 0) === 0 && data.episodes.length > 0) setNewEpisodeTab("all");
+        }
       })
       .catch(() => {
         if (!cancelled) setSeriesEpisodes([]);
@@ -148,6 +184,64 @@ export default function App() {
       cancelled = true;
     };
   }, [selectedSeriesId]);
+
+  // 当前漫画角色表的新角色提示数（后端未升级时静默忽略）。
+  useEffect(() => {
+    if (!selectedSeriesId) {
+      setCharacterHint(0);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getCharacters(selectedSeriesId)
+      .then((registry: CharacterRegistry) => {
+        if (!cancelled) setCharacterHint(registry.unregistered_count ?? 0);
+      })
+      .catch(() => {
+        if (!cancelled) setCharacterHint(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSeriesId, characterModalOpen]);
+
+  // 后台入库任务续接提示：有活跃任务时展示在系列卡片下方。
+  useEffect(() => {
+    if (!selectedSeriesId) {
+      setActiveIngest(null);
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const poll = async () => {
+      try {
+        const data = await api.getActiveIngestJob(selectedSeriesId);
+        if (!cancelled) setActiveIngest(data.active ? data.job : null);
+      } catch (err) {
+        if (!cancelled) setActiveIngest(null);
+        // 后端尚未提供该端点（404/405）时停止无意义的轮询。
+        if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
+          stopped = true;
+        }
+      } finally {
+        if (!cancelled && !stopped) timer = setTimeout(() => void poll(), 3000);
+      }
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [selectedSeriesId, ingestModalOpen]);
+
+  // 上一轮入库完成后，自动刷新系列与话次进度。
+  useEffect(() => {
+    if (!activeIngest) return;
+    if (activeIngest.status === "queued" || activeIngest.status === "running") return;
+    setActiveIngest(null);
+    void loadSeries(selectedSeriesId);
+  }, [activeIngest, loadSeries, selectedSeriesId]);
 
   useEffect(() => {
     if (!selectedSeries) {
@@ -207,6 +301,15 @@ export default function App() {
     await loadSeries(selectedSeriesId);
     await refreshProjectState(selectedSeriesId, selectedProjectId);
   }, [loadSeries, refreshProjectState, selectedSeriesId, selectedProjectId]);
+
+  const toggleNewEpisode = useCallback((episodeNo: number) => {
+    setNewEpisodes((current) => {
+      const selected = new Set(parseEpisodeRangeText(current) ?? []);
+      if (selected.has(episodeNo)) selected.delete(episodeNo);
+      else selected.add(episodeNo);
+      return formatEpisodeRange([...selected]);
+    });
+  }, []);
 
   const handleCreateProject = useCallback(async () => {
     if (!selectedSeriesId) return;
@@ -308,24 +411,73 @@ export default function App() {
               >
                 <div className="truncate font-medium">{series.series_title || series.series_id}</div>
                 <div className="text-[11px] text-console-muted">
-                  {series.series_id} · {series.episode_count} 话
+                  {series.series_id} · 已入库{" "}
+                  {(series.ingested_count ?? series.ingested_episodes.length) > 0 ? (
+                    <span className="font-semibold text-emerald-400">
+                      {series.ingested_count ?? series.ingested_episodes.length}
+                    </span>
+                  ) : (
+                    <span>0</span>
+                  )}{" "}
+                  / {series.episode_count} 话
                 </div>
               </button>
             ))}
           </div>
 
           {selectedSeries && (
-            <button
-              type="button"
-              className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1.5 text-[11px] text-emerald-200 hover:bg-emerald-500/20"
-              onClick={() => {
-                setIngestMode("incremental");
-                setIngestModalOpen(true);
-              }}
-            >
-              <Import className="h-3.5 w-3.5" />
-              为「{selectedSeries.series_title || selectedSeries.series_id}」增量入库新话次
-            </button>
+            <div className="mt-2 space-y-1.5">
+              <button
+                type="button"
+                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1.5 text-[11px] text-emerald-200 hover:bg-emerald-500/20"
+                onClick={() => {
+                  setIngestMode("incremental");
+                  setIngestModalOpen(true);
+                }}
+              >
+                <Import className="h-3.5 w-3.5" />
+                为「{selectedSeries.series_title || selectedSeries.series_id}」增量入库新话次
+              </button>
+              <button
+                type="button"
+                disabled={!selectedSeriesId}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-console-line px-2 py-1.5 text-[11px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
+                onClick={() => setCharacterModalOpen(true)}
+              >
+                <Users className="h-3.5 w-3.5" />
+                <span className="truncate">
+                  「{selectedSeries.series_title || selectedSeries.series_id}」角色与配音
+                </span>
+                {characterHint > 0 && (
+                  <span className="shrink-0 rounded bg-amber-500/20 px-1 text-[10px] text-amber-200">
+                    +{characterHint} 新角色
+                  </span>
+                )}
+              </button>
+              {activeIngest && (
+                <button
+                  type="button"
+                  className="flex w-full items-start gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1.5 text-left text-[10px] text-sky-200 hover:bg-sky-500/20"
+                  title="点击查看实时进度"
+                  onClick={() => {
+                    setResumeIngestJobId(activeIngest.job_id);
+                    setIngestMode("incremental");
+                    setIngestModalOpen(true);
+                  }}
+                >
+                  <span className="mt-1 h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium">
+                      正在入库（{activeIngest.progress}%）
+                    </span>
+                    <span className="line-clamp-2 text-sky-300/80">
+                      {(activeIngest.stage_detail || activeIngest.message || "处理中") +
+                        " · 点击查看"}
+                    </span>
+                  </span>
+                </button>
+              )}
+            </div>
           )}
 
           {selectedSeries && (
@@ -357,19 +509,112 @@ export default function App() {
                     onChange={(event) => setNewEpisodes(event.target.value)}
                   />
                   {seriesEpisodes.length > 0 && (
-                    <div className="flex flex-wrap gap-1">
-                      {seriesEpisodes.map((item) => (
+                    <>
+                      <div className="flex items-center gap-1 text-[10px]">
                         <button
-                          key={item.episode_no}
                           type="button"
-                          title={`第 ${item.episode_no} 话${item.title ? " · " + item.title : ""}`}
-                          className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-console-muted hover:bg-indigo-500/25 hover:text-white"
-                          onClick={() => setNewEpisodes(formatEpisodeRange([item.episode_no]))}
+                          className={
+                            "flex-1 rounded px-1.5 py-1 transition " +
+                            (newEpisodeTab === "ready"
+                              ? "bg-emerald-500/20 text-emerald-200"
+                              : "text-console-muted hover:bg-white/5")
+                          }
+                          onClick={() => setNewEpisodeTab("ready")}
                         >
-                          第{item.episode_no}话
+                          已入库 ({selectedSeriesReadyCount})
                         </button>
-                      ))}
-                    </div>
+                        <button
+                          type="button"
+                          className={
+                            "flex-1 rounded px-1.5 py-1 transition " +
+                            (newEpisodeTab === "all"
+                              ? "bg-indigo-500/25 text-white"
+                              : "text-console-muted hover:bg-white/5")
+                          }
+                          onClick={() => setNewEpisodeTab("all")}
+                        >
+                          全部 ({selectedSeries?.episode_count ?? seriesEpisodes.length})
+                        </button>
+                      </div>
+                      {partialEpisodeCount > 0 && (
+                        <div className="text-[10px] text-amber-300/80">
+                          {partialEpisodeCount} 话仅部分入库（琥珀色 · 未完），请先补全再选入项目
+                        </div>
+                      )}
+                      <div className="flex max-h-44 flex-wrap content-start gap-1 overflow-y-auto rounded border border-console-line/60 bg-black/20 p-1">
+                        {(newEpisodeTab === "ready"
+                          ? readyEpisodes
+                          : seriesEpisodes
+                        ).map((item) => {
+                          const status = episodeIngestStatus(item);
+                          const selected = selectedEpisodeNumbers.includes(item.episode_no);
+                          const projects = item.used_by_projects ?? [];
+                          const disabled = status !== "ready";
+                          const tooltip =
+                            `第 ${item.episode_no} 话${item.title ? " · " + item.title : ""}` +
+                            (status === "partial"
+                              ? " · 仅完成部分步骤，请先增量入库补全"
+                              : status === "none"
+                                ? " · 尚未入库，请先增量入库"
+                                : selected
+                                  ? " · 点击取消选中"
+                                  : " · 点击选入项目") +
+                            (projects.length > 0 ? ` · 已被项目 ${projects.join(", ")} 使用` : "");
+                          return (
+                            <button
+                              key={item.episode_no}
+                              type="button"
+                              disabled={disabled}
+                              title={tooltip}
+                              aria-pressed={selected}
+                              className={
+                                "relative flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition " +
+                                (status === "ready"
+                                  ? selected
+                                    ? "bg-indigo-500/80 text-white ring-1 ring-indigo-300"
+                                    : "border border-emerald-500/50 bg-emerald-500/15 text-emerald-200 hover:bg-indigo-500/25 hover:text-white"
+                                  : status === "partial"
+                                    ? "cursor-not-allowed border border-dashed border-amber-500/60 bg-amber-500/10 text-amber-300/80"
+                                    : "cursor-not-allowed bg-white/[0.03] text-slate-600")
+                              }
+                              onClick={() => {
+                                if (status === "ready") toggleNewEpisode(item.episode_no);
+                              }}
+                            >
+                              第{item.episode_no}话
+                              {status === "ready" ? " ✓" : status === "partial" ? " · 未完" : ""}
+                              {projects.length > 0 && (
+                                <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2 text-[10px]">
+                        <button
+                          type="button"
+                          className="text-emerald-300 hover:text-emerald-100 disabled:opacity-40"
+                          disabled={readyEpisodes.length === 0}
+                          onClick={() =>
+                            setNewEpisodes(
+                              formatEpisodeRange(readyEpisodes.map((item) => item.episode_no)),
+                            )
+                          }
+                        >
+                          全选已入库
+                        </button>
+                        <button
+                          type="button"
+                          className="text-console-muted hover:text-white"
+                          onClick={() => setNewEpisodes("")}
+                        >
+                          清空
+                        </button>
+                        <span className="ml-auto text-console-muted">
+                          已选 {selectedEpisodeNumbers.length} 话
+                        </span>
+                      </div>
+                    </>
                   )}
                   <button
                     type="button"
@@ -419,17 +664,6 @@ export default function App() {
           )}
         </div>
 
-        <div className="border-t border-console-line p-3">
-          <button
-            type="button"
-            disabled={!selectedSeriesId}
-            className="flex w-full items-center justify-center gap-2 rounded-md border border-console-line px-2 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-40"
-            onClick={() => setCharacterModalOpen(true)}
-          >
-            <Users className="h-4 w-4" />
-            角色与音色
-          </button>
-        </div>
       </aside>
 
       {/* 主区域 */}
@@ -584,6 +818,7 @@ export default function App() {
                     projectId={selectedProjectId}
                     onChanged={() => void handleRefresh()}
                     onNavigateGate3={() => setActiveGate("gate3")}
+                    onOpenCharacters={() => setCharacterModalOpen(true)}
                   />
                 )}
                 {activeGate === "gate3" && (
@@ -601,6 +836,7 @@ export default function App() {
 
       <CharacterRegistryModal
         seriesId={selectedSeriesId}
+        seriesTitle={selectedSeries?.series_title}
         open={characterModalOpen}
         onClose={() => setCharacterModalOpen(false)}
         onSaved={() => void loadSeries(selectedSeriesId)}
@@ -612,8 +848,13 @@ export default function App() {
         seriesId={selectedSeriesId || undefined}
         seriesTitle={selectedSeries?.series_title}
         sourceUrl={seriesEpisodes[0]?.source_url}
-        onClose={() => setIngestModalOpen(false)}
+        resumeJobId={resumeIngestJobId || undefined}
+        onClose={() => {
+          setIngestModalOpen(false);
+          setResumeIngestJobId("");
+        }}
         onIngested={(seriesId) => {
+          setActiveIngest(null);
           void loadSeries(seriesId);
         }}
         onCreateProject={(seriesId, episodes) => {

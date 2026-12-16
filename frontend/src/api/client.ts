@@ -3,10 +3,12 @@
  */
 
 import type {
+  ActiveIngestJobResponse,
   ApprovePlanRequest,
   BgmListResponse,
   BgmItem,
   CatalogPreview,
+  CharacterDiscoverResponse,
   CharacterRegistry,
   ComplianceStatusResponse,
   EditorialPlan,
@@ -26,6 +28,9 @@ import type {
   RenderRequest,
   ScriptResponse,
   SeriesSummary,
+  VoicePreviewRequest,
+  VoicePreviewResponse,
+  VoicesResponse,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -79,6 +84,20 @@ export const api = {
 
   getCharacters: (seriesId: string): Promise<CharacterRegistry> =>
     request(`/api/series/${encodeURIComponent(seriesId)}/characters`),
+
+  discoverCharacters: (
+    seriesId: string,
+    apply: boolean = true,
+  ): Promise<CharacterDiscoverResponse> =>
+    request(
+      `/api/series/${encodeURIComponent(seriesId)}/characters/discover?apply=${apply ? "true" : "false"}`,
+      { method: "POST", body: JSON.stringify({ apply }) },
+    ),
+
+  getVoices: (): Promise<VoicesResponse> => request("/api/voices"),
+
+  previewVoice: (payload: VoicePreviewRequest): Promise<VoicePreviewResponse> =>
+    request("/api/voices/preview", { method: "POST", body: JSON.stringify(payload) }),
 
   saveCharacters: (seriesId: string, registry: CharacterRegistry): Promise<CharacterRegistry> =>
     request(`/api/series/${encodeURIComponent(seriesId)}/characters`, {
@@ -245,6 +264,9 @@ export const api = {
 
   getIngestJob: (jobId: string): Promise<IngestJob> =>
     request(`/api/ingest-jobs/${encodeURIComponent(jobId)}`),
+
+  getActiveIngestJob: (seriesId: string): Promise<ActiveIngestJobResponse> =>
+    request(`/api/series/${encodeURIComponent(seriesId)}/ingest-jobs/active`),
 
   listEpisodes: (seriesId: string): Promise<EpisodeListResponse> =>
     request(`/api/series/${encodeURIComponent(seriesId)}/episodes`),

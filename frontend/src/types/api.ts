@@ -93,6 +93,8 @@ export interface SeriesSummary {
   series_title: string;
   episode_count: number;
   ingested_episodes: number[];
+  partial_episodes?: number[];
+  ingested_count?: number;
   projects: ProjectSummary[];
 }
 
@@ -113,6 +115,56 @@ export interface CharacterRegistry {
   narrator_voice_id: string;
   characters: CharacterVoiceEntry[];
   pronunciation_overrides: Record<string, string>;
+  series_title?: string;
+  unregistered_count?: number;
+}
+
+export interface VoiceOption {
+  voice_id: string;
+  label: string;
+  gender: Gender;
+  recommended_for_narrator: boolean;
+}
+
+export interface VoicesResponse {
+  default_narrator_voice_id: string;
+  voices: VoiceOption[];
+}
+
+export interface VoicePreviewRequest {
+  voice_id: string;
+  text?: string;
+  speed?: number;
+  pitch?: number;
+  series_id?: string;
+}
+
+export interface VoicePreviewResponse {
+  audio_url: string;
+  voice_id: string;
+  text?: string;
+  cache_hit?: boolean;
+}
+
+export interface CharacterDiscoveryStats {
+  appearances: number;
+  episodes: number[];
+  sample_lines: string[];
+}
+
+export interface DiscoveredCharacter extends CharacterDiscoveryStats {
+  canonical_name: string;
+  already_registered: boolean;
+}
+
+export interface CharacterDiscoverResponse {
+  series_id: string;
+  series_title: string;
+  added_count: number;
+  total_discovered: number;
+  registry?: CharacterRegistry;
+  discovered?: DiscoveredCharacter[];
+  stats: Record<string, CharacterDiscoveryStats>;
 }
 
 export interface ComplianceThresholds {
@@ -425,6 +477,23 @@ export interface IngestEvent {
   message: string;
   timestamp: string;
   data?: IngestEpisodeResult;
+  current_episode_index?: number;
+  completed_episodes?: number;
+  total_episodes?: number;
+  episode_progress?: number;
+  stage_detail?: string;
+  valid_panels?: number;
+  cache_hits?: number;
+  vlm_calls?: number;
+  elapsed_ms?: number;
+}
+
+export interface IngestLogEntry {
+  seq: number;
+  timestamp: string;
+  stage: string;
+  episode_no: number;
+  message: string;
 }
 
 export interface IngestJob {
@@ -453,6 +522,18 @@ export interface IngestJob {
   started_at: string;
   finished_at: string;
   events: IngestEvent[];
+  requested_episodes?: number[];
+  current_episode_index?: number;
+  completed_episodes?: number;
+  episode_progress?: number;
+  stage_detail?: string;
+  elapsed_ms?: number;
+  recent_logs?: IngestLogEntry[];
+}
+
+export interface ActiveIngestJobResponse {
+  active: boolean;
+  job: IngestJob | null;
 }
 
 export interface EpisodeInfo {
@@ -465,6 +546,8 @@ export interface EpisodeInfo {
   valid_panel_count: number;
   vision_panel_count: number;
   thumbnail_url: string;
+  ingest_status?: "ready" | "partial" | "none";
+  used_by_projects?: string[];
 }
 
 export interface EpisodeListResponse {
@@ -472,6 +555,8 @@ export interface EpisodeListResponse {
   series_title: string;
   episode_count: number;
   episodes: EpisodeInfo[];
+  ready_count?: number;
+  partial_count?: number;
 }
 
 export interface BgmItem {

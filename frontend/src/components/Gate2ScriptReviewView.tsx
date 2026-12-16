@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   ShieldAlert,
   Sparkles,
+  Users,
   Volume2,
 } from "lucide-react";
 import { ApiError, api } from "../api/client";
@@ -41,6 +42,8 @@ interface Props {
   projectId: string;
   onChanged: () => void;
   onNavigateGate3?: () => void;
+  /** 打开当前漫画的角色配音表（改完保存后可直接点单拍「试听 TTS」）。 */
+  onOpenCharacters?: () => void;
 }
 
 /** narration_text 禁止内联控制标签：停顿 <#0.5#>、音效 [sfx:...] 等。 */
@@ -56,7 +59,13 @@ function cloneScript(script: ProjectScript): ProjectScript {
   return JSON.parse(JSON.stringify(script)) as ProjectScript;
 }
 
-export default function Gate2ScriptReviewView({ seriesId, projectId, onChanged, onNavigateGate3 }: Props) {
+export default function Gate2ScriptReviewView({
+  seriesId,
+  projectId,
+  onChanged,
+  onNavigateGate3,
+  onOpenCharacters,
+}: Props) {
   const [resp, setResp] = useState<ScriptResponse | null>(null);
   const [script, setScript] = useState<ProjectScript | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -325,6 +334,17 @@ export default function Gate2ScriptReviewView({ seriesId, projectId, onChanged, 
             </div>
           </div>
           <div className="flex items-center gap-2">
+            {onOpenCharacters && (
+              <button
+                type="button"
+                className="flex items-center gap-1.5 rounded-md border border-indigo-500/50 bg-indigo-500/10 px-3 py-2 text-sm text-indigo-100 hover:bg-indigo-500/20"
+                onClick={onOpenCharacters}
+                title="打开当前漫画的角色与配音表，配置角色音色后可直接单拍试听 TTS"
+              >
+                <Users className="h-4 w-4" />
+                配置本漫角色音色
+              </button>
+            )}
             <button
               type="button"
               disabled={saving}

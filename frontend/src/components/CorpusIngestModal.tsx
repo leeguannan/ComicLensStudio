@@ -23,7 +23,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { ApiError, api, subscribeIngestJobEvents } from "../api/client";
-import type { CatalogPreview, IngestEvent, IngestJob } from "../types/api";
+import type { CatalogPreview, EpisodeInfo, IngestEvent, IngestJob } from "../types/api";
 
 export type CorpusIngestEntryMode = "new" | "incremental";
 
@@ -35,6 +35,8 @@ export interface CorpusIngestModalProps {
   sourceUrl?: string;
   /** 打开时的进入态；缺省按是否有 seriesId 判断。 */
   initialMode?: CorpusIngestEntryMode;
+  /** 后台活跃任务续接：非空时打开弹窗后直接接回该任务的 SSE 流。 */
+  resumeJobId?: string;
   onClose: () => void;
   /** 入库完成回调，用于刷新左侧作品列表。 */
   onIngested?: (seriesId: string, episodes: number[]) => void;
@@ -77,6 +79,28 @@ function errorText(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
 }
+
+function existingStatus(item: EpisodeInfo): "ready" | "partial" | "none" {
+  if (item.ingest_status) return item.ingest_status;
+  if (item.vision_panel_count > 0 && item.total_panels > 0) return "ready";
+  if (item.vision_panel_count > 0 || item.total_panels > 0 || item.ingested_stages.length > 0) {
+    return "partial";
+  }
+  return "none";
+}
+
+function formatElapsed(ms: number | undefined): string {
+  const totalSeconds = Math.max(0, Math.floor((ms ?? 0) / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+const INGEST_STEPS: ReadonlyArray<{ key: string; label: string }> = [
+  { key: "s1_crawl", label: "1. 抓取原图" },
+  { key: "s2_segment", label: "2. 切分镜" },
+  { key: "s3_vision", label: "3. 视觉识图" },
+];
 
 /** 把话次列表压缩成 `1-5,8` 这样的可读写法。 */
 export function formatEpisodeRange(numbers: number[]): string {
@@ -129,6 +153,7 @@ export default function CorpusIngestModal({
   seriesTitle,
   sourceUrl,
   initialMode,
+  resumeJobId,
   onClose,
   onIngested,
   onCreateProject,
@@ -154,6 +179,13 @@ export default function CorpusIngestModal({
   const streamRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const urlTouchedRef = useRef<boolean>(false);
+  const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startStreamRef = useRef<((jobId: string) => void) | null>(null);
+  const logsRef = useRef<HTMLDivElement | null>(null);
+  /** 增量弹窗内的已有话次状态网格（来自 GET /api/series/{id}/episodes）。 */
+  const [existingEpisodes, setExistingEpisodes] = useState<EpisodeInfo[]>([]);
+  const [existingLoading, setExistingLoading] = useState<boolean>(false);
+  const [existingFilter, setExistingFilter] = useState<"none" | "all" | "ready">("none");
 
   const wasOpenRef = useRef<boolean>(false);
   useEffect(() => {
@@ -168,12 +200,73 @@ export default function CorpusIngestModal({
     setPreview(null);
     setRangeText("");
     setFiles([]);
-    setJob(null);
+    // 后台仍有进行中的任务时保留，关闭再打开不丢进度。
+    setJob((current) =>
+      current && (current.status === "queued" || current.status === "running") ? current : null,
+    );
     setEpisodeBadges({});
     setError("");
     setNotice("");
     urlTouchedRef.current = false;
-  }, [open, seriesId, seriesTitle, sourceUrl, initialMode]);
+  }, [open, seriesId, seriesTitle, sourceUrl, initialMode, resumeJobId]);
+
+  // 后台活跃任务无缝续接：接回该 job 的快照与 SSE 流。
+  useEffect(() => {
+    if (!open) return;
+    const jobId = resumeJobId?.trim();
+    if (!jobId) return;
+    if (job && job.job_id === jobId) return;
+    resetJob();
+    setNotice("已接回后台入库任务，继续显示实时进度…");
+    void api
+      .getIngestJob(jobId)
+      .then((snapshot) => {
+        setJob(snapshot);
+        setSeriesIdValue((current) => current || snapshot.series_id);
+        setSeriesTitleValue((current) => current || snapshot.series_title);
+        if (snapshot.status === "queued" || snapshot.status === "running") {
+          startStreamRef.current?.(snapshot.job_id);
+        }
+      })
+      .catch((err) => setError("接回后台入库任务失败：" + errorText(err)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, resumeJobId]);
+
+  // 增量模式：打开即拉取已有话次状态网格（未入库 / 全部 / 已入库）。
+  useEffect(() => {
+    if (!open || entryMode !== "incremental") {
+      setExistingEpisodes([]);
+      return;
+    }
+    const lookupId = (seriesId ?? seriesIdValue).trim();
+    if (!lookupId) {
+      setExistingEpisodes([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      setExistingLoading(true);
+      void api
+        .listEpisodes(lookupId)
+        .then((data) => {
+          if (cancelled) return;
+          setExistingEpisodes(data.episodes);
+          if ((data.ready_count ?? 0) === 0 && data.episodes.length > 0) setExistingFilter("all");
+        })
+        .catch(() => {
+          if (!cancelled) setExistingEpisodes([]);
+        })
+        .finally(() => {
+          if (!cancelled) setExistingLoading(false);
+        });
+    }, 350);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // seriesIdValue 仅在未传入 seriesId 时作为回退查询键。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, entryMode, seriesId, seriesIdValue, job?.status]);
 
   // 增量入库时异步补齐来源 URL（系列话次列表是异步拉取的），不覆盖用户已输入的内容。
   useEffect(() => {
@@ -206,6 +299,7 @@ export default function CorpusIngestModal({
     () => () => {
       streamRef.current?.abort();
       streamRef.current = null;
+      if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
     },
     [],
   );
@@ -213,6 +307,10 @@ export default function CorpusIngestModal({
   const resetJob = useCallback(() => {
     streamRef.current?.abort();
     streamRef.current = null;
+    if (snapshotTimerRef.current) {
+      clearTimeout(snapshotTimerRef.current);
+      snapshotTimerRef.current = null;
+    }
     setJob(null);
     setEpisodeBadges({});
   }, []);
@@ -240,13 +338,97 @@ export default function CorpusIngestModal({
         }
         return next;
       });
-      // 事件本身只带增量信息，拉一次完整快照保证面板数据一致。
-      void api
-        .getIngestJob(event.job_id)
-        .then((snapshot) => setJob(snapshot))
-        .catch(() => undefined);
+      const episode = event.current_episode > 0 ? event.current_episode : 0;
+      setJob((current) => {
+        if (current && current.job_id !== event.job_id) return current;
+        const base: IngestJob =
+          current ??
+          ({
+            job_id: event.job_id,
+            series_id: seriesIdValue,
+            series_title: seriesTitleValue,
+            mode: "remote",
+            status: event.status,
+            stage: event.stage,
+            progress: event.progress,
+            current_episode: event.current_episode,
+            total_episodes: event.total_episodes ?? 0,
+            succeeded_episodes: [],
+            failed_episodes: [],
+            episode_results: [],
+            total_panels: 0,
+            valid_panels: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            vlm_calls: 0,
+            error: "",
+            message: event.message,
+            vision_model: "",
+            created_at: event.timestamp,
+            updated_at: event.timestamp,
+            started_at: event.timestamp,
+            finished_at: "",
+            events: [],
+          } as IngestJob);
+        const next: IngestJob = {
+          ...base,
+          status: event.status,
+          stage: event.stage,
+          progress: event.progress,
+          message: event.message || base.message,
+          current_episode: episode || base.current_episode,
+          total_episodes: event.total_episodes ?? base.total_episodes,
+          current_episode_index: event.current_episode_index ?? base.current_episode_index,
+          completed_episodes: event.completed_episodes ?? base.completed_episodes,
+          episode_progress: event.episode_progress ?? base.episode_progress,
+          stage_detail: event.stage_detail ?? base.stage_detail,
+          valid_panels: event.valid_panels ?? base.valid_panels,
+          cache_hits: event.cache_hits ?? base.cache_hits,
+          vlm_calls: event.vlm_calls ?? base.vlm_calls,
+          elapsed_ms: event.elapsed_ms ?? base.elapsed_ms,
+        };
+        if (event.type === "episode_finished" && event.data) {
+          const item = event.data;
+          next.episode_results = [
+            ...base.episode_results.filter((row) => row.episode_no !== item.episode_no),
+            item,
+          ];
+          if (item.status === "succeeded") {
+            next.succeeded_episodes = [...new Set([...base.succeeded_episodes, item.episode_no])].sort(
+              (a, b) => a - b,
+            );
+            next.failed_episodes = base.failed_episodes.filter((no) => no !== item.episode_no);
+          } else {
+            next.failed_episodes = [...new Set([...base.failed_episodes, item.episode_no])].sort(
+              (a, b) => a - b,
+            );
+            next.succeeded_episodes = base.succeeded_episodes.filter((no) => no !== item.episode_no);
+          }
+        }
+        if (event.type === "episode_failed" && episode > 0) {
+          next.failed_episodes = [...new Set([...base.failed_episodes, episode])].sort(
+            (a, b) => a - b,
+          );
+          next.succeeded_episodes = base.succeeded_episodes.filter((no) => no !== episode);
+        }
+        return next;
+      });
+      // SSE 已自带最新摘要；仅当事件缺少摘要字段（旧后端）或到达终态时，
+      // 才节流拉一次完整快照补齐 episode_results / recent_logs。
+      const hasSummary = event.stage_detail !== undefined || event.episode_progress !== undefined;
+      const terminal = event.status === "succeeded" || event.status === "failed";
+      if (!hasSummary || terminal) {
+        if (snapshotTimerRef.current) return;
+        snapshotTimerRef.current = setTimeout(() => {
+          snapshotTimerRef.current = null;
+          void api
+            .getIngestJob(event.job_id)
+            .then((snapshot) => setJob(snapshot))
+            .catch(() => undefined);
+        }, terminal ? 0 : 2000);
+      }
     },
-    [],
+    [seriesIdValue, seriesTitleValue],
   );
 
   const startStream = useCallback(
@@ -270,6 +452,19 @@ export default function CorpusIngestModal({
     },
     [handleEvent, onIngested],
   );
+
+  useEffect(() => {
+    startStreamRef.current = startStream;
+    return () => {
+      startStreamRef.current = null;
+    };
+  }, [startStream]);
+
+  // 阶段日志自动滚动到底部。
+  useEffect(() => {
+    const node = logsRef.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [job?.recent_logs?.length]);
 
   const handlePreview = useCallback(async () => {
     const url = urlValue.trim();
@@ -403,9 +598,11 @@ export default function CorpusIngestModal({
   const badges: EpisodeBadge[] = (() => {
     if (!job) return [];
     const numbers = new Set<number>([
+      ...(job.requested_episodes ?? []),
       ...job.episode_results.map((item) => item.episode_no),
       ...Object.keys(episodeBadges).map((value) => Number(value)),
     ]);
+    if (numbers.size === 0 && job.current_episode > 0) numbers.add(job.current_episode);
     return [...numbers]
       .sort((a, b) => a - b)
       .map((episode) => {
@@ -419,6 +616,48 @@ export default function CorpusIngestModal({
         };
       });
   })();
+
+  // 统计徽章：从 requested_episodes 补出尚在排队的待处理话次优先于概览计数。
+  const episodeIndexText = (() => {
+    if (!job) return "";
+    const total = job.total_episodes || job.requested_episodes?.length || 0;
+    const requested = job.requested_episodes ?? [];
+    const currentIndex =
+      job.current_episode_index ??
+      (requested.length > 0 && job.current_episode > 0
+        ? requested.indexOf(job.current_episode) + 1
+        : Math.min((job.completed_episodes ?? 0) + 1, Math.max(total, 1)));
+    return `总进度 ${job.progress}% · 第 ${currentIndex || 0}/${total} 话（当前：第 ${
+      job.current_episode || 0
+    } 话） · 已耗时 ${formatElapsed(job.elapsed_ms)}`;
+  })();
+
+  const stageKey = job?.stage ?? "queued";
+  const activeStepIndex =
+    job?.status === "succeeded"
+      ? 3
+      : stageKey === "s1_crawl"
+        ? 0
+        : stageKey === "s2_segment"
+          ? 1
+          : 2;
+  const episodePercent =
+    job?.episode_progress ??
+    (job?.status === "succeeded" ? 100 : Math.max(0, Math.min(100, job?.progress ?? 0)));
+  const liveLogs = [...(job?.recent_logs ?? [])];
+
+  const toggleRangeEpisode = (episodeNo: number) => {
+    const selected = new Set(parseEpisodeRangeText(rangeText) ?? []);
+    if (selected.has(episodeNo)) selected.delete(episodeNo);
+    else selected.add(episodeNo);
+    setRangeText(formatEpisodeRange([...selected]));
+  };
+  const filteredExisting = existingEpisodes.filter((item) => {
+    const status = existingStatus(item);
+    if (existingFilter === "ready") return status === "ready";
+    if (existingFilter === "none") return status === "none";
+    return true;
+  });
 
   return (
     <div
@@ -465,6 +704,104 @@ export default function CorpusIngestModal({
           {entryMode === "incremental" && (
             <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
               增量入库模式：复用已存在的系列 {seriesIdValue || "（未选系列）"}，只会新增话次，不覆盖既有语料。
+            </div>
+          )}
+
+          {entryMode === "incremental" && existingEpisodes.length > 0 && (
+            <div className="rounded-lg border border-console-line bg-console-panel-2/40 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-medium text-slate-200">
+                  已有话次状态
+                  <span className="ml-1.5 text-[11px] font-normal text-console-muted">
+                    共 {existingEpisodes.length} 话 · 点未入库话次可直接填入下方「话次范围」
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 text-[10px]">
+                  {(
+                    [
+                      ["none", "未入库"],
+                      ["all", "全部"],
+                      ["ready", "已入库"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={
+                        "rounded px-2 py-0.5 transition " +
+                        (existingFilter === key
+                          ? "bg-indigo-500/25 text-white"
+                          : "text-console-muted hover:bg-white/5")
+                      }
+                      onClick={() => setExistingFilter(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {existingLoading && (
+                <div className="mt-1 flex items-center gap-1 text-[11px] text-console-muted">
+                  <Loader2 className="h-3 w-3 animate-spin" /> 正在读取已有话次…
+                </div>
+              )}
+              {filteredExisting.length === 0 ? (
+                <div className="mt-2 text-[11px] text-console-muted">
+                  {existingFilter === "none"
+                    ? "没有未入库的话次——该漫画已全部入库。"
+                    : existingFilter === "ready"
+                      ? "还没有已入库的话次，请切到「未入库」选择要处理的话次。"
+                      : "暂无话次。"}
+                </div>
+              ) : (
+                <div className="mt-2 flex max-h-40 flex-wrap content-start gap-1.5 overflow-y-auto rounded border border-console-line/60 bg-black/20 p-1.5">
+                  {filteredExisting.map((item) => {
+                    const status = existingStatus(item);
+                    const selected = (parseEpisodeRangeText(rangeText) ?? []).includes(
+                      item.episode_no,
+                    );
+                    const ready = status === "ready";
+                    const tooltip =
+                      `第 ${item.episode_no} 话${item.title ? " · " + item.title : ""}` +
+                      (ready
+                        ? " · 已入库"
+                        : status === "partial"
+                          ? " · 仅完成部分步骤，可重新勾选补全"
+                          : " · 未入库，点击勾选/取消") +
+                      (item.used_by_projects?.length
+                        ? ` · 已被项目 ${item.used_by_projects.join(", ")} 使用`
+                        : "");
+                    return (
+                      <button
+                        key={item.episode_no}
+                        type="button"
+                        disabled={ready || jobRunning}
+                        title={tooltip}
+                        aria-pressed={selected}
+                        className={
+                          "relative rounded px-1.5 py-0.5 text-[11px] transition " +
+                          (ready
+                            ? "cursor-default border border-emerald-500/50 bg-emerald-600/25 text-emerald-200"
+                            : status === "partial"
+                              ? "border border-dashed border-amber-500/60 bg-amber-500/10 text-amber-200 hover:bg-indigo-500/25 hover:text-white"
+                              : "border border-console-line/70 bg-white/[0.04] text-slate-300 hover:bg-indigo-500/25 hover:text-white ") +
+                          (selected && !ready ? " ring-1 ring-indigo-400" : "") +
+                          (jobRunning ? " opacity-60" : "")
+                        }
+                        onClick={() => {
+                          if (!ready) toggleRangeEpisode(item.episode_no);
+                        }}
+                      >
+                        第{item.episode_no}话
+                        {ready ? " ✓" : status === "partial" ? " · 未完" : selected ? " +" : ""}
+                        {item.used_by_projects && item.used_by_projects.length > 0 && (
+                          <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-sky-400" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -713,9 +1050,55 @@ export default function CorpusIngestModal({
                 />
               </div>
               <div className="mt-1 text-[11px] text-console-muted">
-                {job.progress}% · 第 {job.current_episode || 0}/{job.total_episodes} 话 ·{" "}
-                {job.message || STAGE_LABELS[job.stage] || job.stage}
+                {episodeIndexText}
               </div>
+
+              {/* 3 步阶段进度条 */}
+              <div className="mt-2 grid grid-cols-3 gap-1.5">
+                {INGEST_STEPS.map((step, index) => {
+                  const done = activeStepIndex > index || job.status === "succeeded";
+                  const active = activeStepIndex === index && job.status !== "succeeded";
+                  return (
+                    <div
+                      key={step.key}
+                      className={
+                        "rounded border px-2 py-1 text-[11px] " +
+                        (done
+                          ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                          : active
+                            ? "border-indigo-400/70 bg-indigo-500/15 text-indigo-100"
+                            : "border-console-line bg-white/[0.03] text-console-muted")
+                      }
+                    >
+                      <span className="flex items-center gap-1">
+                        {done && <CheckCircle2 className="h-3 w-3 shrink-0" />}
+                        {active && <Loader2 className="h-3 w-3 shrink-0 animate-spin" />}
+                        {step.label}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              {job.stage_detail && (
+                <div className="mt-1.5 text-[11px] text-sky-200/90">{job.stage_detail}</div>
+              )}
+              {jobRunning && (
+                <div className="mt-1.5">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-full rounded-full bg-sky-400 transition-all"
+                      style={{ width: `${Math.max(0, Math.min(100, episodePercent))}%` }}
+                    />
+                  </div>
+                  <div className="mt-0.5 flex justify-between text-[10px] text-console-muted">
+                    <span>当前话内进度</span>
+                    <span>{episodePercent}%</span>
+                  </div>
+                </div>
+              )}
+              {!jobRunning && !jobFinished && job.message && (
+                <div className="mt-1 text-[11px] text-console-muted">{job.message}</div>
+              )}
 
               {badges.length > 0 && (
                 <div className="mt-2 flex flex-wrap gap-1.5">
@@ -736,7 +1119,19 @@ export default function CorpusIngestModal({
                       第{badge.episode}话
                       {badge.status === "succeeded" ? <CheckCircle2 className="h-3 w-3" /> : null}
                       {badge.status === "failed" ? <XCircle className="h-3 w-3" /> : null}
-                      {badge.status === "running" ? STAGE_LABELS[badge.stage] ?? badge.stage : null}
+                      {badge.status === "running"
+                        ? badge.stage === "s1_crawl"
+                          ? "抓图中"
+                          : badge.stage === "s2_segment"
+                            ? "切图中"
+                            : badge.stage === "s3_vision"
+                              ? `识图 ${
+                                  job.current_episode === badge.episode
+                                    ? `${episodePercent}%`
+                                    : "中"
+                                }`
+                              : badge.stage || STAGE_LABELS[badge.stage] || "处理中"
+                        : null}
                       {badge.status === "pending" ? "待处理" : null}
                     </span>
                   ))}
@@ -748,6 +1143,29 @@ export default function CorpusIngestModal({
                 <Stat label="VLM 缓存命中" value={job.cache_hits} />
                 <Stat label="VLM 新请求" value={job.vlm_calls} />
               </div>
+
+              {liveLogs.length > 0 && (
+                <div className="mt-2">
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-console-muted">
+                    <span>实时阶段日志</span>
+                    <span>{liveLogs.length} 条</span>
+                  </div>
+                  <div
+                    ref={logsRef}
+                    className="max-h-36 overflow-y-auto rounded border border-console-line/60 bg-black/30 p-2 font-mono text-[11px] leading-relaxed text-slate-300"
+                  >
+                    {liveLogs.map((entry) => (
+                      <div key={entry.seq} className="whitespace-pre-wrap break-all">
+                        <span className="text-slate-500">
+                          {String(entry.timestamp || "").slice(11, 19) || "--:--:--"}{" "}
+                          {entry.episode_no > 0 ? `第${entry.episode_no}话 ` : ""}
+                        </span>
+                        {entry.message}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {job.error && (
                 <div className="mt-2 flex items-start gap-1 text-[11px] text-red-300">
