@@ -61,10 +61,22 @@ _CATALOG_STAGE_BY_STAGE = {
     STAGE_SEGMENT: "s2_panels",
     STAGE_VISION: "s3_vision",
 }
+_RECENT_LOG_LIMIT = 40
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _elapsed_ms(started_at: str, finished_at: str) -> int:
+    if not started_at:
+        return 0
+    try:
+        start = datetime.fromisoformat(started_at)
+        end = datetime.fromisoformat(finished_at) if finished_at else datetime.now(timezone.utc)
+    except ValueError:
+        return 0
+    return max(0, int((end - start).total_seconds() * 1000))
 
 
 class IngestBusyError(RuntimeError):
@@ -100,7 +112,13 @@ class IngestJob:
     stage: str = "queued"
     progress: int = 0
     current_episode: int = 0
+    current_episode_index: int = 0
     total_episodes: int = 0
+    requested_episodes: list[int] = field(default_factory=list)
+    completed_episodes: int = 0
+    episode_progress: int = 0
+    stage_detail: str = ""
+    recent_logs: list[dict[str, Any]] = field(default_factory=list)
     succeeded_episodes: list[int] = field(default_factory=list)
     failed_episodes: list[int] = field(default_factory=list)
     episode_results: list[dict[str, Any]] = field(default_factory=list)
@@ -130,7 +148,14 @@ class IngestJob:
             "stage": self.stage,
             "progress": self.progress,
             "current_episode": self.current_episode,
+            "current_episode_index": self.current_episode_index,
             "total_episodes": self.total_episodes,
+            "requested_episodes": list(self.requested_episodes),
+            "completed_episodes": self.completed_episodes,
+            "episode_progress": self.episode_progress,
+            "stage_detail": self.stage_detail,
+            "elapsed_ms": _elapsed_ms(self.started_at, self.finished_at),
+            "recent_logs": [dict(item) for item in self.recent_logs],
             "succeeded_episodes": list(self.succeeded_episodes),
             "failed_episodes": list(self.failed_episodes),
             "episode_results": [dict(item) for item in self.episode_results],
@@ -223,6 +248,7 @@ class IngestJobRunner:
             series_title=series_title,
             mode=mode,
             total_episodes=len(tasks),
+            requested_episodes=[int(task.episode_no) for task in tasks],
             vision_model=vision_model or DEFAULT_VISION_MODEL,
         )
         self._jobs[job.job_id] = job
@@ -276,11 +302,19 @@ class IngestJobRunner:
             total = max(1, len(tasks))
             for index, task in enumerate(tasks, start=1):
                 job.current_episode = task.episode_no
+                job.current_episode_index = index
+                job.episode_progress = 0
+                job.stage_detail = "准备中"
+                base_counters = {
+                    "valid_panels": job.valid_panels,
+                    "cache_hits": job.cache_hits,
+                    "cache_misses": job.cache_misses,
+                    "vlm_calls": job.vlm_calls,
+                }
                 self._emit(
                     job,
                     "episode_started",
                     f"第 {task.episode_no} 话开始处理",
-                    progress=self._episode_progress(index - 1, total),
                 )
                 outcome = await self._run_episode(
                     job,
@@ -288,6 +322,7 @@ class IngestJobRunner:
                     series_root=series_root,
                     http=http,
                     llm=llm,
+                    base_counters=base_counters,
                 )
                 job.episode_results.append(outcome)
                 if outcome["status"] == "succeeded":
@@ -295,16 +330,22 @@ class IngestJobRunner:
                 else:
                     job.failed_episodes.append(task.episode_no)
                 job.total_panels += int(outcome["panels_total"])
-                job.valid_panels += int(outcome["valid_panels"])
-                job.cache_hits += int(outcome["cache_hits"])
-                job.cache_misses += int(outcome["cache_misses"])
-                job.vlm_calls += int(outcome["vlm_calls"])
+                job.valid_panels = base_counters["valid_panels"] + int(outcome["valid_panels"])
+                job.cache_hits = base_counters["cache_hits"] + int(outcome["cache_hits"])
+                job.cache_misses = base_counters["cache_misses"] + int(outcome["cache_misses"])
+                job.vlm_calls = base_counters["vlm_calls"] + int(outcome["vlm_calls"])
+                job.completed_episodes = index
+                job.episode_progress = 100
+                job.stage_detail = (
+                    f"第 {task.episode_no} 话完成"
+                    if outcome["status"] == "succeeded"
+                    else f"第 {task.episode_no} 话失败"
+                )
                 self._emit(
                     job,
                     "episode_finished" if outcome["status"] == "succeeded" else "episode_failed",
                     f"第 {task.episode_no} 话"
                     + ("完成" if outcome["status"] == "succeeded" else f"失败：{outcome['error']}"),
-                    progress=self._episode_progress(index, total),
                     data=outcome,
                 )
 
@@ -352,6 +393,7 @@ class IngestJobRunner:
         series_root: Path,
         http: Any | None,
         llm: Any | None,
+        base_counters: Mapping[str, int] | None = None,
     ) -> dict[str, Any]:
         episode_no = int(task.episode_no)
         outcome: dict[str, Any] = {
@@ -367,14 +409,26 @@ class IngestJobRunner:
             "error": "",
         }
         raw_dir = raw_dir_for(series_root, episode_no)
+        base = dict(base_counters or {})
         try:
             if task.episode is not None:
                 self._emit(job, STAGE_CRAWL, f"第 {episode_no} 话：抓取原图", stage=STAGE_CRAWL)
+
+                def _on_download(done: int, total: int, skipped: int) -> None:
+                    pct = int(20 * done / max(1, total))
+                    detail = f"抓取原图 {done}/{total}" + (
+                        f"（跳过已存在 {skipped}）" if skipped else ""
+                    )
+                    self._set_episode_progress(job, pct, detail)
+                    # 细粒度进度必须实时推入 SSE，否则前端只能等到阶段切换才刷新。
+                    self._emit(job, STAGE_CRAWL, detail, stage=STAGE_CRAWL)
+
                 result = await crawl_episode(
                     http,
                     task.episode,
                     raw_dir,
                     concurrency=self._crawl_concurrency,
+                    on_progress=_on_download,
                 )
                 outcome["images"] = len(result.saved) + len(result.skipped)
                 if result.failures:
@@ -391,7 +445,15 @@ class IngestJobRunner:
             else:
                 outcome["images"] = len(list(raw_dir.glob("*"))) if raw_dir.is_dir() else 0
                 outcome["stages"].append(_CATALOG_STAGE_BY_STAGE[STAGE_CRAWL])
+                self._set_episode_progress(job, 20, f"原图已就绪（本地图片 {outcome['images']} 张）")
+                self._emit(
+                    job,
+                    STAGE_CRAWL,
+                    f"原图已就绪（本地图片 {outcome['images']} 张）",
+                    stage=STAGE_CRAWL,
+                )
 
+            self._set_episode_progress(job, 20, f"第 {episode_no} 话：切分镜")
             self._emit(job, STAGE_SEGMENT, f"第 {episode_no} 话：切分镜", stage=STAGE_SEGMENT)
             # 同步的 OpenCV/Pillow 切图必须离开事件循环，否则 SSE 会被卡死。
             records = await asyncio.to_thread(
@@ -404,6 +466,10 @@ class IngestJobRunner:
             outcome["panels_total"] = len(records)
             outcome["valid_panels"] = sum(1 for record in records if record.is_valid)
             outcome["stages"].append(_CATALOG_STAGE_BY_STAGE[STAGE_SEGMENT])
+            self._set_episode_progress(job, 30, f"切分镜完成（{outcome['valid_panels']}/{outcome['panels_total']} 有效）")
+            job.valid_panels = base.get("valid_panels", 0) + int(outcome["valid_panels"])
+            if job.stage == STAGE_SEGMENT:
+                job.progress = self._overall_progress(job)
             if not records:
                 outcome["error"] = "切图失败：未切出任何分镜"
                 self._emit(job, STAGE_SEGMENT, f"第 {episode_no} 话切图失败", stage=STAGE_SEGMENT)
@@ -411,6 +477,30 @@ class IngestJobRunner:
 
             self._emit(job, STAGE_VISION, f"第 {episode_no} 话：识图", stage=STAGE_VISION)
             stats = VisionStats()
+
+            def _on_vision(data: dict[str, Any]) -> None:
+                done_panels = int(data.get("done_panels") or 0)
+                total_valid = max(1, int(data.get("total_valid_panels") or 0))
+                pct = 30 + int(70 * done_panels / total_valid)
+                phase = str(data.get("phase") or "vlm_batch")
+                phase_label = {"cache_check": "检查缓存", "tall_panel": "长条格", "vlm_batch": "批次识图"}.get(
+                    phase, phase
+                )
+                detail = (
+                    f"识图 {done_panels}/{total_valid}（{phase_label}，"
+                    f"缓存命中 {data.get('cache_hits', 0)}，VLM 调用 {data.get('vlm_calls', 0)}）"
+                )
+                self._set_episode_progress(
+                    job,
+                    min(100, pct),
+                    detail,
+                )
+                job.valid_panels = base.get("valid_panels", 0) + int(outcome["valid_panels"])
+                job.cache_hits = base.get("cache_hits", 0) + int(data.get("cache_hits") or 0)
+                job.cache_misses = base.get("cache_misses", 0) + int(data.get("cache_misses") or 0)
+                job.vlm_calls = base.get("vlm_calls", 0) + int(data.get("vlm_calls") or 0)
+                self._emit(job, STAGE_VISION, detail, stage=STAGE_VISION)
+
             await extract_episode_vision(
                 llm,
                 series_root=series_root,
@@ -420,12 +510,18 @@ class IngestJobRunner:
                 series_title=job.series_title,
                 characters=self._load_characters(series_root),
                 stats_out=stats,
+                on_progress=_on_vision,
             )
             outcome["cache_hits"] = stats.cache_hits
             outcome["cache_misses"] = stats.cache_misses
             outcome["vlm_calls"] = stats.vlm_calls
             outcome["stages"].append(_CATALOG_STAGE_BY_STAGE[STAGE_VISION])
             outcome["status"] = "succeeded"
+            self._set_episode_progress(
+                job,
+                100,
+                f"识图完成（缓存命中 {stats.cache_hits}，VLM 调用 {stats.vlm_calls}）",
+            )
             self._emit(
                 job,
                 STAGE_VISION,
@@ -453,6 +549,18 @@ class IngestJobRunner:
         if total <= 0:
             return 0
         return max(0, min(100, int(100 * done / total)))
+
+    def _set_episode_progress(self, job: IngestJob, percent: int, detail: str) -> None:
+        job.episode_progress = max(0, min(100, int(percent)))
+        job.stage_detail = self._scrub(detail)
+        job.progress = self._overall_progress(job)
+
+    def _overall_progress(self, job: IngestJob) -> int:
+        if job.total_episodes <= 0:
+            return 0
+        index = max(1, min(job.current_episode_index or 1, job.total_episodes))
+        fraction = (index - 1 + job.episode_progress / 100.0) / job.total_episodes
+        return min(99, max(0, int(fraction * 100)))
 
     def _scrub(self, text: str) -> str:
         return scrub_text(text, self._workspace_root)
@@ -512,6 +620,8 @@ class IngestJobRunner:
             job.stage = stage
         if progress is not None:
             job.progress = max(0, min(100, int(progress)))
+        elif job.status == "running":
+            job.progress = self._overall_progress(job)
         if status is not None:
             job.status = status
         if message:
@@ -527,12 +637,32 @@ class IngestJobRunner:
             "stage": job.stage,
             "progress": job.progress,
             "current_episode": job.current_episode,
+            "current_episode_index": job.current_episode_index,
+            "completed_episodes": job.completed_episodes,
+            "total_episodes": job.total_episodes,
+            "episode_progress": job.episode_progress,
+            "stage_detail": job.stage_detail,
+            "valid_panels": job.valid_panels,
+            "cache_hits": job.cache_hits,
+            "vlm_calls": job.vlm_calls,
+            "elapsed_ms": _elapsed_ms(job.started_at, job.finished_at),
             "message": job.message,
             "timestamp": now,
         }
         if data is not None:
             event["data"] = dict(data)
         job.events.append(event)
+        job.recent_logs.append(
+            {
+                "seq": job.seq,
+                "timestamp": now,
+                "stage": job.stage,
+                "episode_no": job.current_episode,
+                "message": job.message,
+            }
+        )
+        if len(job.recent_logs) > _RECENT_LOG_LIMIT:
+            del job.recent_logs[:-_RECENT_LOG_LIMIT]
 
     # ------------------------------------------------------------------
     # SSE

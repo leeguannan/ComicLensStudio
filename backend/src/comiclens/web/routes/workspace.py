@@ -2,17 +2,33 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
+import re
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, File, Request, UploadFile
+from fastapi import APIRouter, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import ValidationError
 
-from ...core.io_utils import write_bytes_atomic
-from ...core.schemas import CharacterRegistry, ProjectConfig, SeriesCatalog, validate_relpath
+from ...core.config import AppConfig, load_config
+from ...core.io_utils import write_bytes_atomic, write_json_atomic
+from ...core.schemas import (
+    CharacterRegistry,
+    CharacterVoiceEntry,
+    ProjectConfig,
+    SeriesCatalog,
+    validate_relpath,
+)
+from ...providers.tts_base import TTSError
+from ...providers.tts_minimax import (
+    DEFAULT_VOICE,
+    MINIMAX_PITCH_RANGE,
+    MINIMAX_VOICES,
+    wav_duration_ms,
+)
 from ...studio.project_store import (
     ProjectStoreError,
     init_project,
@@ -22,12 +38,14 @@ from ...studio.project_store import (
     validate_project_id,
 )
 from ...studio.tts_engine import (
+    TTS_CACHE_RELDIR,
     load_character_registry,
     save_character_registry,
 )
 from ..server import (
     APP_VERSION,
     ApiError,
+    _scrub,
     safe_series_id,
     series_root_of,
 )
@@ -55,6 +73,31 @@ MAX_BGM_BYTES = 50 * 1024 * 1024
 #: 系列内 BGM 目录（相对 series_root）。
 BGM_DIR_REL = "_global_cache/bgm"
 
+#: 角色发现时忽略的泛称（大小写不敏感）。
+_GENERIC_SPEAKERS = frozenset(
+    item.casefold()
+    for item in (
+        "",
+        "旁白",
+        "解说",
+        "未知",
+        "未知角色",
+        "路人",
+        "群众",
+        "众人",
+        "画外音",
+        "narrator",
+        "unknown",
+    )
+)
+_SAMPLE_LINE_LIMIT = 2
+_SAMPLE_LINE_CHARS = 40
+_PREVIEW_DEFAULT_TEXT = "你好，这是当前角色的配音音色试听效果。"
+_PREVIEW_TEXT_LIMIT = 80
+_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-()]{0,79}$")
+_EPISODE_DIR_RE = re.compile(r"^ep_(\d+)$")
+_PANEL_EPISODE_RE = re.compile(r"^ep(\d+):")
+
 
 def _iso_mtime(path: Path) -> str:
     from datetime import datetime, timezone
@@ -72,6 +115,13 @@ def _read_catalog(series_root: Path) -> SeriesCatalog | None:
         return SeriesCatalog.model_validate(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError):
         return None
+
+
+def _series_title(series_root: Path, series_id: str) -> str:
+    catalog = _read_catalog(series_root)
+    if catalog is not None and catalog.series_title.strip():
+        return catalog.series_title
+    return series_id
 
 
 def _project_summary(series_root: Path, project_dir: Path) -> dict[str, Any] | None:
@@ -110,10 +160,14 @@ def _summarize_series(series_root: Path) -> dict[str, Any] | None:
     if catalog is None:
         return None
     ingested_episodes: list[int] = []
+    partial_episodes: list[int] = []
     for item in catalog.episodes:
         episode_dir = series_root / "corpus" / "episodes" / f"ep_{item.episode_no:03d}"
-        if (episode_dir / "02_panels" / "panels.json").is_file():
+        status = _episode_ingest_status(series_root, item.episode_no, item.ingested_stages)
+        if status == "ready":
             ingested_episodes.append(item.episode_no)
+        elif status == "partial":
+            partial_episodes.append(item.episode_no)
     projects: list[dict[str, Any]] = []
     projects_dir = series_root / "projects"
     if projects_dir.is_dir():
@@ -132,8 +186,215 @@ def _summarize_series(series_root: Path) -> dict[str, Any] | None:
         "series_title": catalog.series_title,
         "episode_count": len(catalog.episodes),
         "ingested_episodes": ingested_episodes,
+        "ingested_count": len(ingested_episodes),
+        "partial_episodes": partial_episodes,
         "projects": projects,
     }
+
+
+def _read_json_file(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+async def _request_json_object(request: Request, *, required: bool) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw or not raw.strip():
+        if required:
+            raise ApiError(422, "请求体不能为空")
+        return {}
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise ApiError(422, "请求体必须是合法 JSON") from exc
+    if not isinstance(payload, dict):
+        raise ApiError(422, "请求体必须是 JSON 对象")
+    return payload
+
+
+def _parse_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes"}:
+            return True
+        if lowered in {"false", "0", "no"}:
+            return False
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ApiError(422, "apply 必须是布尔值（true / false）")
+
+
+def _clean_speaker(raw: Any) -> str:
+    """Normalize one speaker name; return ``""`` for empty / generic labels."""
+    if not isinstance(raw, str):
+        return ""
+    name = re.sub(r"\s+", " ", raw).strip()
+    if not name or name.casefold() in _GENERIC_SPEAKERS:
+        return ""
+    if len(name) > 40:
+        return ""
+    return name
+
+
+def _add_sample_line(samples: list[str], raw_line: Any) -> None:
+    if not isinstance(raw_line, str):
+        return
+    line = re.sub(r"\s+", " ", raw_line).strip()
+    if not line:
+        return
+    if len(line) > _SAMPLE_LINE_CHARS:
+        line = line[:_SAMPLE_LINE_CHARS]
+    if line in samples or len(samples) >= _SAMPLE_LINE_LIMIT:
+        return
+    samples.append(line)
+
+
+def _discover_speaker_stats(series_root: Path) -> dict[str, dict[str, Any]]:
+    """Scan this series' vision dialogues and clip_dialogue beats for real speakers."""
+    stats: dict[str, dict[str, Any]] = {}
+
+    def _entry(name: str) -> dict[str, Any]:
+        return stats.setdefault(
+            name, {"appearances": 0, "episodes": set(), "sample_lines": []}
+        )
+
+    episodes_dir = series_root / "corpus" / "episodes"
+    if episodes_dir.is_dir():
+        for episode_dir in sorted(episodes_dir.iterdir(), key=lambda p: p.name):
+            vision_path = episode_dir / "03_vision" / "vision.json"
+            if not episode_dir.is_dir() or not vision_path.is_file():
+                continue
+            data = _read_json_file(vision_path)
+            if not isinstance(data, dict):
+                continue
+            episode_no = 0
+            match = _EPISODE_DIR_RE.fullmatch(episode_dir.name)
+            if match:
+                episode_no = int(match.group(1))
+            elif isinstance(data.get("episode_no"), int) and not isinstance(
+                data.get("episode_no"), bool
+            ):
+                episode_no = int(data["episode_no"])
+            panels = data.get("panels")
+            if not isinstance(panels, list):
+                continue
+            for panel in panels:
+                if not isinstance(panel, dict):
+                    continue
+                dialogues = panel.get("dialogues")
+                if not isinstance(dialogues, list):
+                    continue
+                for dialogue in dialogues:
+                    if not isinstance(dialogue, dict):
+                        continue
+                    name = _clean_speaker(dialogue.get("speaker"))
+                    if not name:
+                        continue
+                    item = _entry(name)
+                    item["appearances"] += 1
+                    if episode_no > 0:
+                        item["episodes"].add(episode_no)
+                    _add_sample_line(
+                        item["sample_lines"],
+                        dialogue.get("translated_text") or dialogue.get("original_text"),
+                    )
+
+    projects_dir = series_root / "projects"
+    if projects_dir.is_dir():
+        for project_dir in sorted(projects_dir.iterdir(), key=lambda p: p.name):
+            script_path = project_dir / "02_script" / "script.json"
+            if not project_dir.is_dir() or not script_path.is_file():
+                continue
+            data = _read_json_file(script_path)
+            if not isinstance(data, dict):
+                continue
+            beats = data.get("beats")
+            if not isinstance(beats, list):
+                continue
+            for beat in beats:
+                if not isinstance(beat, dict) or beat.get("track") != "clip_dialogue":
+                    continue
+                name = _clean_speaker(beat.get("speaker"))
+                if not name:
+                    continue
+                item = _entry(name)
+                item["appearances"] += 1
+                visual = beat.get("visual")
+                keys = visual.get("panel_keys") if isinstance(visual, dict) else None
+                if isinstance(keys, list):
+                    for key in keys:
+                        if not isinstance(key, str):
+                            continue
+                        match = _PANEL_EPISODE_RE.match(key)
+                        if match:
+                            item["episodes"].add(int(match.group(1)))
+                _add_sample_line(
+                    item["sample_lines"],
+                    beat.get("narration_text") or beat.get("tts_text"),
+                )
+    return stats
+
+
+def _registered_name_set(registry: CharacterRegistry) -> set[str]:
+    names: set[str] = set()
+    for entry in registry.characters:
+        names.add(entry.canonical_name.casefold())
+        names.update(alias.casefold() for alias in entry.aliases if alias)
+    return names
+
+
+def _discovery_stats_payload(stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        name: {
+            "appearances": int(item["appearances"]),
+            "episodes": sorted(item["episodes"]),
+            "sample_lines": list(item["sample_lines"]),
+        }
+        for name, item in stats.items()
+    }
+
+
+def _episode_ingest_status(
+    series_root: Path, episode_no: int, stages: list[str] | None = None
+) -> str:
+    """ready = 切图+识图齐全；partial = 只落了一部分；none = 未入库。"""
+    episode_dir = series_root / "corpus" / "episodes" / f"ep_{episode_no:03d}"
+    panels_path = episode_dir / "02_panels" / "panels.json"
+    vision_path = episode_dir / "03_vision" / "vision.json"
+
+    panels = _read_json_file(panels_path) if panels_path.is_file() else None
+    vision = _read_json_file(vision_path) if vision_path.is_file() else None
+    vision_count = 0
+    if isinstance(vision, dict):
+        raw_panels = vision.get("panels")
+        vision_count = len(raw_panels) if isinstance(raw_panels, list) else 0
+    valid_panels = 0
+    if isinstance(panels, dict):
+        try:
+            valid_panels = int(panels.get("valid_panel_count") or 0)
+        except (TypeError, ValueError):
+            valid_panels = 0
+
+    if (
+        panels_path.is_file()
+        and vision_path.is_file()
+        and vision_count > 0
+        and (valid_panels <= 0 or vision_count >= valid_panels)
+    ):
+        return "ready"
+    raw_dir = episode_dir / "01_raw"
+    has_raw = raw_dir.is_dir() and any(
+        child.is_file() and not child.name.startswith(".") for child in raw_dir.iterdir()
+    )
+    if has_raw or panels_path.is_file():
+        return "partial"
+    if stages and any(stage in {"s1_raw", "s2_panels", "s3_vision"} for stage in stages):
+        return "partial"
+    return "none"
 
 
 def _workspace_listing(request: Request) -> list[dict[str, Any]]:
@@ -205,7 +466,295 @@ def list_series(request: Request) -> list[dict[str, Any]]:
 def get_characters(series_id: str, request: Request) -> dict[str, Any]:
     series_root = series_root_of(request, series_id)
     registry = load_character_registry(series_root, series_id=series_id)
-    return registry.model_dump(mode="json")
+    payload = registry.model_dump(mode="json")
+    stats = _discover_speaker_stats(series_root)
+    registered = _registered_name_set(registry)
+    unregistered = [name for name in stats if name.casefold() not in registered]
+    payload["series_title"] = _series_title(series_root, series_id)
+    payload["unregistered_count"] = len(unregistered)
+    return payload
+
+
+@router.post("/series/{series_id}/characters/discover")
+async def discover_characters(
+    series_id: str,
+    request: Request,
+    apply: bool | None = Query(default=None),
+) -> dict[str, Any]:
+    """Auto-discover speakers from this series' corpus; never overwrite saved voices."""
+    series_root = series_root_of(request, series_id)
+    body = await _request_json_object(request, required=False)
+    if "apply" in body and body["apply"] is not None:
+        apply_flag = _parse_bool(body["apply"])
+    elif apply is not None:
+        apply_flag = bool(apply)
+    else:
+        apply_flag = True
+
+    registry = load_character_registry(series_root, series_id=series_id)
+    stats = _discover_speaker_stats(series_root)
+    registered = _registered_name_set(registry)
+    ranked = sorted(
+        stats.items(),
+        key=lambda item: (-int(item[1]["appearances"]), item[0]),
+    )
+
+    existing_ids = {entry.character_id for entry in registry.characters}
+    used_voice_ids = {entry.voice_id for entry in registry.characters if entry.voice_id}
+    used_voice_ids.add(registry.narrator_voice_id or DEFAULT_VOICE)
+    candidate_voices = [voice[0] for voice in MINIMAX_VOICES if voice[0] not in used_voice_ids]
+
+    discovered: list[dict[str, Any]] = []
+    added_count = 0
+    next_serial = 1
+    for name, item in ranked:
+        already = name.casefold() in registered
+        if not already:
+            while f"char_{next_serial:02d}" in existing_ids:
+                next_serial += 1
+            character_id = f"char_{next_serial:02d}"
+            next_serial += 1
+            voice_id = candidate_voices.pop(0) if candidate_voices else ""
+            try:
+                registry.characters.append(
+                    CharacterVoiceEntry(
+                        character_id=character_id,
+                        canonical_name=name,
+                        gender="unknown",
+                        voice_id=voice_id,
+                    )
+                )
+            except ValidationError as exc:  # pragma: no cover - defensive
+                raise ApiError(422, "角色发现结果校验失败", extra={"errors": _safe_errors(exc)}) from exc
+            registered.add(name.casefold())
+            existing_ids.add(character_id)
+            if voice_id:
+                used_voice_ids.add(voice_id)
+            added_count += 1
+        discovered.append(
+            {
+                "canonical_name": name,
+                "already_registered": already,
+                "appearances": int(item["appearances"]),
+                "episodes": sorted(item["episodes"]),
+                "sample_lines": list(item["sample_lines"]),
+            }
+        )
+
+    if apply_flag and added_count > 0:
+        save_character_registry(series_root, registry)
+
+    return {
+        "series_id": series_id,
+        "series_title": _series_title(series_root, series_id),
+        "added_count": added_count,
+        "total_discovered": len(discovered),
+        "registry": registry.model_dump(mode="json"),
+        "discovered": discovered,
+        "stats": _discovery_stats_payload(stats),
+    }
+
+
+@router.get("/voices")
+def get_voices() -> dict[str, Any]:
+    """MiniMax 系统音色目录（真实可用 ID，前端按推荐旁白/男声/女声分组）。"""
+    voices = [
+        {
+            "voice_id": voice_id,
+            "label": label,
+            "gender": gender,
+            "recommended_for_narrator": voice_id == DEFAULT_VOICE,
+        }
+        for voice_id, label, gender in MINIMAX_VOICES
+    ]
+    return {"default_narrator_voice_id": DEFAULT_VOICE, "voices": voices}
+
+
+def _voice_preview_payload(
+    body: dict[str, Any],
+) -> tuple[str, str, float, int, str]:
+    voice_id = str(body.get("voice_id") or "").strip()
+    if not voice_id:
+        raise ApiError(422, "voice_id 不能为空")
+    if not _VOICE_ID_RE.fullmatch(voice_id):
+        raise ApiError(422, "voice_id 含有非法字符或长度超限")
+
+    raw_text = body.get("text")
+    if raw_text is None:
+        text = _PREVIEW_DEFAULT_TEXT
+    elif isinstance(raw_text, str):
+        text = raw_text.strip()
+        if not text:
+            text = _PREVIEW_DEFAULT_TEXT
+    else:
+        raise ApiError(422, "text 必须是字符串")
+    if len(text) > _PREVIEW_TEXT_LIMIT:
+        raise ApiError(422, f"试听文本不能超过 {_PREVIEW_TEXT_LIMIT} 字")
+
+    speed_raw = body.get("speed", 1.0)
+    if isinstance(speed_raw, bool) or not isinstance(speed_raw, (int, float)):
+        raise ApiError(422, "speed 必须是 0.5–2.0 之间的数值")
+    speed = float(speed_raw)
+    if not (0.5 <= speed <= 2.0):
+        raise ApiError(422, "speed 必须是 0.5–2.0 之间的数值")
+
+    pitch_raw = body.get("pitch", 0)
+    if isinstance(pitch_raw, bool) or not isinstance(pitch_raw, int):
+        raise ApiError(422, "pitch 必须是 -12–12 之间的整数")
+    pitch = int(pitch_raw)
+    low, high = MINIMAX_PITCH_RANGE
+    if not (low <= pitch <= high):
+        raise ApiError(422, f"pitch 必须是 {low}–{high} 之间的整数")
+
+    raw_series = body.get("series_id")
+    if raw_series is None or (isinstance(raw_series, str) and not raw_series.strip()):
+        series_id = "voice_preview"
+    elif isinstance(raw_series, str):
+        series_id = safe_series_id(raw_series.strip())
+    else:
+        raise ApiError(422, "series_id 必须是字符串")
+    return voice_id, text, speed, pitch, series_id
+
+
+def _preview_fingerprint(
+    *,
+    model: str,
+    voice_id: str,
+    text: str,
+    speed: float,
+    pitch: int,
+) -> str:
+    raw = json.dumps(
+        {
+            "model": model,
+            "voice_id": voice_id,
+            "text": text,
+            "speed": round(float(speed), 2),
+            "pitch": int(pitch),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _app_config(request: Request) -> AppConfig:
+    cfg = getattr(request.app.state, "config", None)
+    if isinstance(cfg, AppConfig):
+        return cfg
+    try:
+        return load_config()
+    except (OSError, ValueError, TypeError):
+        return AppConfig()
+
+
+@router.post("/voices/preview")
+async def preview_voice(request: Request) -> dict[str, Any]:
+    """MiniMax 音色试听（全局缓存：同参数第二次直接命中，不再调用供应商）。"""
+    body = await _request_json_object(request, required=True)
+    voice_id, text, speed, pitch, series_id = _voice_preview_payload(body)
+
+    cfg = _app_config(request)
+    tts_cfg = cfg.tts
+    model = tts_cfg.model or "speech-2.8-hd"
+    language = tts_cfg.language or "zh-CN"
+    series_root = series_root_of(request, series_id, must_exist=False)
+    cache_dir = series_root / TTS_CACHE_RELDIR
+    fingerprint = _preview_fingerprint(
+        model=model, voice_id=voice_id, text=text, speed=speed, pitch=pitch
+    )
+    cache_path = cache_dir / f"preview_{fingerprint}.wav"
+    meta_path = cache_path.with_suffix(".meta.json")
+    audio_relpath = f"{TTS_CACHE_RELDIR}/{cache_path.name}"
+    audio_url = f"/api/media/{series_id}/{audio_relpath}"
+
+    if cache_path.is_file() and cache_path.stat().st_size > 0:
+        duration_ms = 0
+        if meta_path.is_file():
+            meta = _read_json_file(meta_path)
+            if isinstance(meta, dict):
+                try:
+                    duration_ms = int(meta.get("duration_ms") or 0)
+                except (TypeError, ValueError):
+                    duration_ms = 0
+        if duration_ms <= 0:
+            duration_ms = wav_duration_ms(cache_path.read_bytes(), 32000)
+        return {
+            "voice_id": voice_id,
+            "text": text,
+            "speed": speed,
+            "pitch": pitch,
+            "audio_url": audio_url,
+            "duration_ms": duration_ms,
+            "cache_hit": True,
+        }
+
+    client = getattr(request.app.state, "tts_client", None)
+    owned = client is None
+    if owned:
+        if not (cfg.minimax_api_key or "").strip() and not _env_minimax_key():
+            raise ApiError(503, "未配置 MINIMAX_API_KEY，无法试听音色")
+        from ...providers.tts_minimax import MiniMaxTTS
+
+        client = MiniMaxTTS(
+            api_key=cfg.minimax_api_key or None,
+            group_id=cfg.minimax_group_id or None,
+            model=model,
+        )
+    try:
+        result = await client.synthesize(
+            text,
+            voice_id=voice_id,
+            emotion="neutral",
+            language=language,
+            speed=speed,
+            pitch=pitch,
+        )
+    except TTSError as exc:
+        message = _scrub(str(exc), request)
+        if "MINIMAX_API_KEY" in message:
+            raise ApiError(503, "未配置 MINIMAX_API_KEY，无法试听音色") from exc
+        raise ApiError(502, "音色试听合成失败：" + message) from exc
+    finally:
+        if owned and hasattr(client, "aclose"):
+            try:
+                await client.aclose()
+            except Exception:  # pragma: no cover
+                pass
+
+    write_bytes_atomic(cache_path, result.audio_bytes)
+    duration_ms = int(
+        result.duration_ms or wav_duration_ms(result.audio_bytes, result.sample_rate)
+    )
+    write_json_atomic(
+        meta_path,
+        {
+            "fingerprint": fingerprint,
+            "voice_id": voice_id,
+            "text": text,
+            "model": model,
+            "language": language,
+            "speed": speed,
+            "pitch": pitch,
+            "duration_ms": duration_ms,
+        },
+    )
+    return {
+        "voice_id": voice_id,
+        "text": text,
+        "speed": speed,
+        "pitch": pitch,
+        "audio_url": audio_url,
+        "duration_ms": duration_ms,
+        "cache_hit": False,
+    }
+
+
+def _env_minimax_key() -> str:
+    import os
+
+    return (os.environ.get("MINIMAX_API_KEY") or "").strip()
 
 
 @router.put("/series/{series_id}/characters")

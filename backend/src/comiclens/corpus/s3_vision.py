@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -505,6 +506,7 @@ async def extract_episode_vision(
     prompt_path: str | Path | None = None,
     write_cache: bool = True,
     stats_out: VisionStats | None = None,
+    on_progress: Callable[[dict[str, Any]], Any] | None = None,
 ) -> EpisodeVisionManifest:
     """Extract vision records for every valid panel of an episode.
 
@@ -559,6 +561,37 @@ async def extract_episode_vision(
         else:
             normal_misses.append(panel)
 
+    def _notify(
+        phase: str,
+        done_panels: int,
+        *,
+        batch_index: int = 0,
+        total_batches: int = 0,
+    ) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(
+                {
+                    "phase": phase,
+                    "done_panels": done_panels,
+                    "total_valid_panels": stats.panels - stats.skipped_invalid,
+                    "cache_hits": stats.cache_hits,
+                    "cache_misses": stats.cache_misses,
+                    "vlm_calls": stats.vlm_calls,
+                    "batch_index": batch_index,
+                    "total_batches": total_batches,
+                }
+            )
+        except Exception:  # noqa: BLE001 - 进度回调绝不能影响识图主流程
+            pass
+
+    total_batches = len(tall_misses) + (
+        (len(normal_misses) + size - 1) // size if normal_misses else 0
+    )
+    batches_done = 0
+    _notify("cache_check", stats.cache_hits, total_batches=total_batches)
+
     # Tall panels must never be squeezed into a multi-panel batch: each tall
     # panel is sliced into overlapping tiles and extracted one panel at a time.
     for panel in tall_misses:
@@ -586,6 +619,13 @@ async def extract_episode_vision(
                 record,
             )
         records.append(record)
+        batches_done += 1
+        _notify(
+            "tall_panel",
+            stats.cache_hits + batches_done,
+            batch_index=batches_done,
+            total_batches=total_batches,
+        )
 
     for offset in range(0, len(normal_misses), size):
         group = normal_misses[offset : offset + size]
@@ -615,6 +655,13 @@ async def extract_episode_vision(
                     record,
                 )
             records.append(record)
+            batches_done += 1
+            _notify(
+                "vlm_batch",
+                stats.cache_hits + batches_done,
+                batch_index=batches_done,
+                total_batches=total_batches,
+            )
             continue
 
         # Multi-panel single call; fall back to per-panel calls if the model's
@@ -701,6 +748,13 @@ async def extract_episode_vision(
                     record,
                 )
             records.append(record)
+        batches_done += 1
+        _notify(
+            "vlm_batch",
+            stats.cache_hits + batches_done,
+            batch_index=batches_done,
+            total_batches=total_batches,
+        )
 
     order = {panel.panel_key: index for index, panel in enumerate(panels_manifest.panels)}
     records.sort(key=lambda record: order.get(record.panel_key, 0))

@@ -23,6 +23,13 @@
 5. `analysis_dimensions`：给出 3 个深度拆解维度（人设反差/伏笔回收/叙事结构/现实隐喻等），每个包含 `dim_id`、`heading`、`thesis` 和 1–2 个 `evidence_panel_keys` 用于批注放大或跨话对比。
 6. `omitted_plot_notes`：主动列出你计划砍掉的注水桥段（字符串列表）。
 
+## 字数控制
+
+- `core_thesis`：100–180 字。
+- `opening_hook`：80–150 字。
+- 每个 `explosion_reason` 与 `analysis_dimensions[].thesis`：80–150 字。
+- 各字段务必精炼完整，避免因字数膨胀导致 JSON 被截断。
+
 ## 硬性约束
 
 - 只能引用摘要中实际出现且未标记结局禁区的 `panel_key`；严禁编造不存在的格。

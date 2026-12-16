@@ -12,9 +12,10 @@ from __future__ import annotations
 import asyncio
 import io
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import httpx
 from bs4 import BeautifulSoup
@@ -250,20 +251,36 @@ async def download_images(
     concurrency: int = 8,
     deep_verify: bool = True,
     default_headers: dict[str, str] | None = None,
+    on_progress: Callable[[int, int, int], Any] | None = None,
 ) -> tuple[list[Path], list[Path], list[dict[str, str]]]:
     """Download images concurrently; return ``(saved, skipped, failures)``."""
     target_dir = Path(raw_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     semaphore = asyncio.Semaphore(max(1, concurrency))
-    outcomes = await asyncio.gather(
-        *(
-            _download_one(
-                client, url, target_dir, index, semaphore=semaphore, deep_verify=deep_verify
-                , default_headers=default_headers
-            )
-            for index, url in enumerate(urls, start=1)
+    total = len(urls)
+    lock = asyncio.Lock()
+    done_count = 0
+    skipped_count = 0
+
+    async def _one(index: int, url: str) -> tuple[Path | None, str | None, bool]:
+        nonlocal done_count, skipped_count
+        outcome = await _download_one(
+            client, url, target_dir, index, semaphore=semaphore, deep_verify=deep_verify
+            , default_headers=default_headers
         )
-    )
+        async with lock:
+            done_count += 1
+            if outcome[2]:
+                skipped_count += 1
+            current_done, current_skipped = done_count, skipped_count
+        if on_progress is not None:
+            try:
+                on_progress(current_done, total, current_skipped)
+            except Exception:  # noqa: BLE001 - 进度回调绝不能影响下载主流程
+                pass
+        return outcome
+
+    outcomes = await asyncio.gather(*(_one(index, url) for index, url in enumerate(urls, start=1)))
     saved: list[Path] = []
     skipped: list[Path] = []
     failures: list[dict[str, str]] = []
@@ -321,6 +338,7 @@ async def crawl_episode(
     concurrency: int = 8,
     deep_verify: bool = True,
     imported_source_dir: Path | None = None,
+    on_progress: Callable[[int, int, int], Any] | None = None,
 ) -> CrawlResult:
     """Fetch one catalog episode's images into ``raw_dir``.
 
@@ -376,6 +394,7 @@ async def crawl_episode(
         concurrency=concurrency,
         deep_verify=deep_verify,
         default_headers=viewer_headers,
+        on_progress=on_progress,
     )
     result.saved, result.skipped, result.failures = saved, skipped, failures
     return result

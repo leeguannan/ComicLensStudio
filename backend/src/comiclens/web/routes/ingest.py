@@ -51,6 +51,8 @@ from ...corpus.s1_crawler import (
     raw_dir_for,
     validate_image_bytes,
 )
+from ...studio.project_store import PROJECT_FILE
+from .workspace import _episode_ingest_status, _read_json_file
 from ..ingest_runner import IngestBusyError, IngestEpisodeTask, IngestJobRunner
 from ..server import ApiError, _scrub, safe_series_id, series_root_of
 
@@ -604,6 +606,20 @@ async def get_ingest_job(request: Request, job_id: str) -> dict[str, Any]:
     return snapshot
 
 
+@router.get("/series/{series_id}/ingest-jobs/active")
+async def get_active_ingest_job(request: Request, series_id: str) -> dict[str, Any]:
+    """返回该系列当前正在运行/排队的入库任务快照，供前端刷新后接回进度条。"""
+    safe_series_id(series_id)
+    series_root = series_root_of(request, series_id, must_exist=False)
+    if not series_root.is_dir() and not (series_root / "corpus").is_dir():
+        raise ApiError(404, f"系列不存在：{series_id}")
+    runner = _runner(request)
+    job = runner.active_job_for(series_id)
+    if job is None:
+        return {"active": False, "job": None}
+    return {"active": True, "job": job.snapshot()}
+
+
 @router.get("/ingest-jobs/{job_id}/events")
 async def get_ingest_job_events(request: Request, job_id: str) -> StreamingResponse:
     runner = _runner(request)
@@ -628,14 +644,42 @@ async def get_ingest_job_events(request: Request, job_id: str) -> StreamingRespo
 
 @router.get("/series/{series_id}/episodes")
 async def get_series_episodes(request: Request, series_id: str) -> dict[str, Any]:
-    """List every catalog episode with its panel counts and a thumbnail URL."""
+    """List every catalog episode with ingest status, usage and a thumbnail URL."""
     series_root = series_root_of(request, series_id)
     catalog = _read_catalog_or_none(series_root)
     if catalog is None:  # pragma: no cover - series_root_of already checks
         raise ApiError(404, "系列不存在或缺少语料")
 
+    used_by: dict[int, list[str]] = {}
+    projects_dir = series_root / "projects"
+    if projects_dir.is_dir():
+        for child in sorted(projects_dir.iterdir(), key=lambda p: p.name):
+            project_file = child / PROJECT_FILE
+            if not child.is_dir() or not project_file.is_file():
+                continue
+            data = _read_json_file(project_file)
+            if not isinstance(data, dict):
+                continue
+            episodes = data.get("source_episodes")
+            if not isinstance(episodes, list):
+                continue
+            for number in episodes:
+                if isinstance(number, int) and not isinstance(number, bool):
+                    used_by.setdefault(number, [])
+                    if child.name not in used_by[number]:
+                        used_by[number].append(child.name)
+
     episodes: list[dict[str, Any]] = []
+    ready_count = 0
+    partial_count = 0
     for item in catalog.episodes:
+        ingest_status = _episode_ingest_status(
+            series_root, item.episode_no, list(item.ingested_stages)
+        )
+        if ingest_status == "ready":
+            ready_count += 1
+        elif ingest_status == "partial":
+            partial_count += 1
         panels_path = (
             series_root
             / "corpus"
@@ -689,11 +733,15 @@ async def get_series_episodes(request: Request, series_id: str) -> dict[str, Any
                 "valid_panel_count": valid_panel_count,
                 "vision_panel_count": vision_panel_count,
                 "thumbnail_url": thumbnail_url,
+                "ingest_status": ingest_status,
+                "used_by_projects": sorted(used_by.get(item.episode_no, [])),
             }
         )
     return {
         "series_id": catalog.series_id,
         "series_title": catalog.series_title,
         "episode_count": len(episodes),
+        "ready_count": ready_count,
+        "partial_count": partial_count,
         "episodes": episodes,
     }

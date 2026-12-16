@@ -10,6 +10,7 @@ self-approve checkpoint #1.
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import Sequence
 from pathlib import Path
@@ -22,6 +23,7 @@ from ..core.schemas import (
     HighlightClipRange,
 )
 from ..providers.llm_base import ChatMessage, parse_json_response
+from ..providers.llm_base import LLMTruncatedError
 from .corpus_digest import build_planner_digest
 from .project_store import (
     compute_tail_spoiler_keys,
@@ -36,9 +38,13 @@ __all__ = [
     "default_prompt_path",
     "generate_editorial_plan",
     "approve_editorial_plan",
+    "resolve_series_title",
 ]
 
 PROMPT_PATH = Path(__file__).resolve().parents[3] / "prompts" / "planner_commentary.md"
+PLANNER_MAX_TOKENS = 16384
+PLANNER_THINKING_BUDGET = 4096
+logger = logging.getLogger(__name__)
 
 MAX_CLIP_PANELS = 6
 MAX_HOOK_PANELS = 2
@@ -52,6 +58,19 @@ class PlanValidationError(RuntimeError):
 
 def default_prompt_path() -> Path:
     return PROMPT_PATH
+
+
+def resolve_series_title(series_root: str | Path, series_id: str) -> str:
+    """作品名取自语料目录的 catalog.series_title，缺失时回退 series_id。"""
+    catalog_path = Path(series_root) / "corpus" / "catalog.json"
+    try:
+        data = json.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return series_id
+    title = data.get("series_title") if isinstance(data, dict) else None
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    return series_id
 
 
 def _build_prompt(
@@ -274,7 +293,7 @@ async def generate_editorial_plan(
         root, project.source_episodes, tail_ratio=project.thresholds.ending_spoiler_tail_ratio
     )
     prompt = _build_prompt(
-        series_title=project.series_id,
+        series_title=resolve_series_title(root, project.series_id),
         source_episodes=project.source_episodes,
         total_valid_panels=digest.total_valid_panels,
         tail_spoiler_keys=digest.tail_spoiler_keys,
@@ -288,13 +307,40 @@ async def generate_editorial_plan(
         model=cfg.model.planner_model,
         fallbacks=cfg.model.planner_fallbacks,
         temperature=0.4,
-        max_tokens=8000,
+        max_tokens=PLANNER_MAX_TOKENS,
         enable_thinking=True,
+        thinking_budget=PLANNER_THINKING_BUDGET,
     )
     content = str(getattr(response, "content", "") or "").strip()
     if not content:
         raise PlanValidationError("百炼 planner 返回空内容")
-    raw = parse_json_response(content, finish_reason=str(getattr(response, "finish_reason", "") or ""))
+    truncated = str(getattr(response, "finish_reason", "") or "") == "length"
+    raw: Any = None
+    if not truncated:
+        try:
+            raw = parse_json_response(
+                content,
+                finish_reason=str(getattr(response, "finish_reason", "") or ""),
+            )
+        except LLMTruncatedError:
+            truncated = True
+    if truncated:
+        logger.warning("planner 输出被截断，关闭深度思考并重试一次（max_tokens=%s）", PLANNER_MAX_TOKENS)
+        response = await client.chat(
+            messages,
+            model=cfg.model.planner_model,
+            fallbacks=cfg.model.planner_fallbacks,
+            temperature=0.4,
+            max_tokens=PLANNER_MAX_TOKENS,
+            enable_thinking=False,
+        )
+        content = str(getattr(response, "content", "") or "").strip()
+        if not content:
+            raise PlanValidationError("百炼 planner 降级重试返回空内容")
+        raw = parse_json_response(
+            content,
+            finish_reason=str(getattr(response, "finish_reason", "") or ""),
+        )
     if isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], dict):
         raw = raw[0]
     if not isinstance(raw, dict):

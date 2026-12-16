@@ -10,6 +10,7 @@ and the automatic five-gate compliance evaluation are all enforced here.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from collections.abc import Sequence
@@ -26,9 +27,10 @@ from ..core.schemas import (
     ScriptBeat,
     VisualDirective,
 )
-from ..providers.llm_base import ChatMessage, parse_json_response
+from ..providers.llm_base import ChatMessage, LLMTruncatedError, parse_json_response
 from .compliance import ComplianceGuard
 from .corpus_digest import build_scriptwriter_context
+from .planner import resolve_series_title
 from .project_store import (
     compute_script_content_hash,
     load_editorial_plan,
@@ -52,6 +54,11 @@ __all__ = [
 PROMPT_PATH = Path(__file__).resolve().parents[3] / "prompts" / "scriptwriter_commentary.md"
 SCRIPT_FALLBACK_MODELS = ("qwen-plus",)
 DEFAULT_ANNOTATION_BBOX = [0.15, 0.15, 0.85, 0.85]
+SCRIPT_MAX_TOKENS = 16384
+SCRIPT_TRUNCATION_RETRY_HINT = (
+    "上一次输出超出长度限制，请保持总拍数在 45–65 拍且每拍文案精炼，输出完整合法 JSON"
+)
+logger = logging.getLogger(__name__)
 
 PAUSE_TAG_RE = re.compile(r"<#\s*(\d+(?:\.\d+)?)\s*#>")
 EMOTIONS = frozenset(
@@ -334,7 +341,7 @@ async def generate_script(
         plan.title_candidates[0] if plan.title_candidates else ""
     )
     prompt = _build_prompt(
-        series_title=project.series_id,
+        series_title=resolve_series_title(root, project.series_id),
         selected_title=selected_title,
         core_thesis=plan.core_thesis,
         human_notes=plan.human_notes,
@@ -351,15 +358,44 @@ async def generate_script(
         model=cfg.model.script_model,
         fallbacks=list(SCRIPT_FALLBACK_MODELS),
         temperature=0.65,
-        max_tokens=16384,
+        max_tokens=SCRIPT_MAX_TOKENS,
         enable_thinking=False,
     )
     content = str(getattr(response, "content", "") or "").strip()
     if not content:
         raise ScriptValidationError("百炼 scriptwriter 返回空内容")
-    raw = parse_json_response(
-        content, finish_reason=str(getattr(response, "finish_reason", "") or "")
-    )
+    truncated = str(getattr(response, "finish_reason", "") or "") == "length"
+    raw: Any = None
+    if not truncated:
+        try:
+            raw = parse_json_response(
+                content, finish_reason=str(getattr(response, "finish_reason", "") or "")
+            )
+        except LLMTruncatedError:
+            truncated = True
+    if truncated:
+        logger.warning(
+            "scriptwriter 输出被截断，要求压缩拍数后重试一次（max_tokens=%s）",
+            SCRIPT_MAX_TOKENS,
+        )
+        retry_messages = [
+            ChatMessage(role="user", content=prompt),
+            ChatMessage(role="user", content=SCRIPT_TRUNCATION_RETRY_HINT),
+        ]
+        response = await client.chat(
+            retry_messages,
+            model=cfg.model.script_model,
+            fallbacks=list(SCRIPT_FALLBACK_MODELS),
+            temperature=0.65,
+            max_tokens=SCRIPT_MAX_TOKENS,
+            enable_thinking=False,
+        )
+        content = str(getattr(response, "content", "") or "").strip()
+        if not content:
+            raise ScriptValidationError("百炼 scriptwriter 降级重试返回空内容")
+        raw = parse_json_response(
+            content, finish_reason=str(getattr(response, "finish_reason", "") or "")
+        )
     raw_beats = _extract_raw_beats(raw)
     if not raw_beats:
         raise ScriptValidationError("scriptwriter 返回的 beats 为空")

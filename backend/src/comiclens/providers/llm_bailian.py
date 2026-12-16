@@ -72,16 +72,16 @@ def _should_retry_without_thinking(
     model: str,
 ) -> bool:
     """Return True when stripping enable_thinking and retrying once is appropriate."""
-    if status_code != 400:
+    if status_code not in (400, 422):
         return False
-    if "enable_thinking" not in payload:
+    if "enable_thinking" not in payload and "thinking_budget" not in payload:
         return False
     lowered = body_text.lower()
     if any(marker in lowered for marker in _MODEL_MISSING_MARKERS):
         return False
     if any(marker in lowered for marker in _ACCESS_DENIED_MARKERS):
         return False
-    if "enable_thinking" in lowered:
+    if "enable_thinking" in lowered or "thinking_budget" in lowered:
         return True
     if not model.strip().lower().startswith("qwen"):
         if any(marker in lowered for marker in _INVALID_PARAMETER_MARKERS):
@@ -261,9 +261,13 @@ class BailianClient(LLMClient):
                     )
                 ):
                     stripped_thinking_retried = True
-                    payload = {k: v for k, v in payload.items() if k != "enable_thinking"}
+                    payload = {
+                        k: v
+                        for k, v in payload.items()
+                        if k not in ("enable_thinking", "thinking_budget")
+                    }
                     logger.warning(
-                        "模型 %s 不支持 enable_thinking 参数，已剥离该参数并原地重试一次",
+                        "模型 %s 不支持思考控制参数，已剥离 enable_thinking/thinking_budget 并原地重试一次",
                         model,
                     )
                     try:
