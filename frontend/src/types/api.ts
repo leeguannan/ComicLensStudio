@@ -124,6 +124,9 @@ export interface VoiceOption {
   label: string;
   gender: Gender;
   recommended_for_narrator: boolean;
+  category?: "narrator" | "male" | "female" | string;
+  style?: string;
+  recommended_for?: string;
 }
 
 export interface VoicesResponse {

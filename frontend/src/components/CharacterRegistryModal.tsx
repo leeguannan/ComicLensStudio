@@ -20,6 +20,7 @@ import type {
   CharacterVoiceEntry,
   DiscoveredCharacter,
   Gender,
+  VoiceOption,
   VoicesResponse,
 } from "../types/api";
 
@@ -63,7 +64,24 @@ function errorText(error: unknown): string {
 function voiceOptionLabel(voiceId: string, voices: VoicesResponse | null): string {
   if (!voices) return voiceId || "未选择音色";
   const found = voices.voices.find((item) => item.voice_id === voiceId);
-  return found ? `${found.label}` : voiceId ? `自定义：${voiceId}` : "未选择音色";
+  return found ? voiceSelectOptionLabel(found) : voiceId ? `自定义：${voiceId}` : "未选择音色";
+}
+
+/** 旁白判定：后端按 category 分类，旧后端仅提供 recommended_for_narrator，一并兼容。 */
+function isNarratorVoice(item: VoiceOption): boolean {
+  return item.category === "narrator" || item.recommended_for_narrator;
+}
+
+function voiceGenderLabel(gender: VoiceOption["gender"]): string {
+  if (gender === "male") return "男";
+  if (gender === "female") return "女";
+  return "未知";
+}
+
+/** 下拉 option 统一文案：主播名 + 风格词 + 性别。 */
+function voiceSelectOptionLabel(item: VoiceOption): string {
+  const style = item.style ? ` · ${item.style}` : "";
+  return `${item.label}${style}（${voiceGenderLabel(item.gender)}）`;
 }
 
 const CUSTOM_VOICE = "__custom__";
@@ -159,6 +177,14 @@ export default function CharacterRegistryModal({
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const narratorCatalog = voices ? voices.voices.filter(isNarratorVoice) : [];
+  const currentNarrator = voices?.voices.find(
+    (item) => item.voice_id === registry.narrator_voice_id,
+  );
+  const currentNarratorMeta = currentNarrator
+    ? [currentNarrator.style, currentNarrator.recommended_for].filter(Boolean).join(" · ")
+    : "";
 
   const updateCharacter = (index: number, patch: Partial<CharacterVoiceEntry>) => {
     setRegistry((current) => {
@@ -463,7 +489,120 @@ export default function CharacterRegistryModal({
                     }
                   />
                 </div>
+                {currentNarratorMeta && (
+                  <div className="mt-1 text-[11px] text-slate-300">{currentNarratorMeta}</div>
+                )}
               </div>
+
+              {voices && narratorCatalog.length > 0 && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="text-xs font-medium text-console-muted">
+                      推荐旁白快捷选用与试听
+                    </span>
+                    <span className="text-[10px] text-console-muted">
+                      点卡片选用 · 点 ▶ 连续对比
+                    </span>
+                  </div>
+                  <div className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-4">
+                    {narratorCatalog.map((item) => {
+                      const selected = registry.narrator_voice_id === item.voice_id;
+                      const previewId = `narrator-quick-${item.voice_id}`;
+                      const selectVoice = () => {
+                        setRegistry((current) => ({
+                          ...current,
+                          narrator_voice_id: item.voice_id,
+                        }));
+                        setCustomVoiceKeys((current) => ({ ...current, narrator: false }));
+                        setSavedFlag(false);
+                      };
+                      return (
+                        <div
+                          key={item.voice_id}
+                          role="button"
+                          tabIndex={0}
+                          aria-pressed={selected}
+                          onClick={selectVoice}
+                          onKeyDown={(event) => {
+                            if (event.target !== event.currentTarget) return;
+                            if (event.key === "Enter" || event.key === " ") {
+                              event.preventDefault();
+                              selectVoice();
+                            }
+                          }}
+                          title={`${voiceSelectOptionLabel(item)}${
+                            item.recommended_for ? ` · ${item.recommended_for}` : ""
+                          }`}
+                          className={
+                            "cursor-pointer rounded-md border p-2 transition " +
+                            (selected
+                              ? "border-indigo-500 bg-indigo-500/15"
+                              : "border-console-line bg-console-panel-2/50 hover:border-indigo-500/50 hover:bg-white/5")
+                          }
+                        >
+                          <div className="flex items-start justify-between gap-1">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="truncate text-xs font-medium text-slate-100">
+                                  {item.label}
+                                </span>
+                                <span className="rounded bg-white/10 px-1 text-[10px] text-slate-300">
+                                  {voiceGenderLabel(item.gender)}
+                                </span>
+                                {selected && (
+                                  <span className="rounded bg-indigo-500/30 px-1 text-[10px] text-indigo-200">
+                                    当前选用
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 truncate text-[10px] text-slate-300">
+                                {item.style || "未标注风格"}
+                              </div>
+                              <div className="truncate text-[10px] text-console-muted">
+                                {item.recommended_for || "未标注适用场景"}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className={
+                                "flex shrink-0 items-center gap-1 rounded border px-1.5 py-1 text-[10px] transition disabled:opacity-50 " +
+                                (previewKey === previewId
+                                  ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-100"
+                                  : "border-console-line text-slate-200 hover:bg-white/5")
+                              }
+                              disabled={previewLoadingKey === previewId}
+                              title={
+                                previewKey === previewId
+                                  ? `停止试听 ${item.label}`
+                                  : `试听 ${item.label}`
+                              }
+                              aria-label={
+                                previewKey === previewId
+                                  ? `停止试听 ${item.label}`
+                                  : `试听 ${item.label}`
+                              }
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void handlePreview(previewId, item.voice_id, {
+                                  text: "你好，这是当前旁白的配音音色试听效果。",
+                                });
+                              }}
+                            >
+                              {previewLoadingKey === previewId ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : previewKey === previewId ? (
+                                <Square className="h-3 w-3" />
+                              ) : (
+                                <Play className="h-3 w-3" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div>
                 <div className="mb-2 flex items-center justify-between">
@@ -712,7 +851,7 @@ interface VoiceSelectProps {
   placeholder?: string;
 }
 
-/** 中文音色选单：按 推荐旁白 / 男声 / 女声 分组；目录缺失时退化为裸输入框。 */
+/** 中文音色选单：按 推荐旁白 / 男角色音色 / 女角色音色 / 其他 分组；目录缺失时退化为裸输入框。 */
 function VoiceSelect({
   value,
   voices,
@@ -753,21 +892,20 @@ function VoiceSelect({
       </div>
     );
   }
-  const narrator = voices.voices.filter((item) => item.recommended_for_narrator);
+  const narrator = voices.voices.filter(isNarratorVoice);
   const male = voices.voices.filter(
-    (item) => !item.recommended_for_narrator && item.gender === "male",
+    (item) => !isNarratorVoice(item) && item.gender === "male",
   );
   const female = voices.voices.filter(
-    (item) => !item.recommended_for_narrator && item.gender === "female",
+    (item) => !isNarratorVoice(item) && item.gender === "female",
   );
   const others = voices.voices.filter(
-    (item) => !item.recommended_for_narrator && item.gender !== "male" && item.gender !== "female",
+    (item) => !isNarratorVoice(item) && item.gender !== "male" && item.gender !== "female",
   );
   const renderOptions = (items: typeof voices.voices) =>
     items.map((item) => (
       <option key={item.voice_id} value={item.voice_id}>
-        {item.label}
-        {item.recommended_for_narrator ? "（推荐旁白）" : ""}
+        {voiceSelectOptionLabel(item)}
       </option>
     ));
   return (
@@ -783,9 +921,15 @@ function VoiceSelect({
       }}
     >
       <option value="">未选择（留空自动路由）</option>
-      {narrator.length > 0 && <optgroup label="推荐旁白">{renderOptions(narrator)}</optgroup>}
-      {male.length > 0 && <optgroup label="男声">{renderOptions(male)}</optgroup>}
-      {female.length > 0 && <optgroup label="女声">{renderOptions(female)}</optgroup>}
+      {narrator.length > 0 && (
+        <optgroup label={`推荐旁白（${narrator.length}）`}>{renderOptions(narrator)}</optgroup>
+      )}
+      {male.length > 0 && (
+        <optgroup label={`男角色音色（${male.length}）`}>{renderOptions(male)}</optgroup>
+      )}
+      {female.length > 0 && (
+        <optgroup label={`女角色音色（${female.length}）`}>{renderOptions(female)}</optgroup>
+      )}
       {others.length > 0 && <optgroup label="其他">{renderOptions(others)}</optgroup>}
       <option value={CUSTOM_VOICE}>自定义 voice_id…</option>
     </select>
