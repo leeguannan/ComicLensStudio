@@ -26,6 +26,7 @@ from ...providers.tts_base import TTSError
 from ...providers.tts_minimax import (
     DEFAULT_VOICE,
     MINIMAX_PITCH_RANGE,
+    MINIMAX_VOICE_CATALOG,
     MINIMAX_VOICES,
     wav_duration_ms,
 )
@@ -557,16 +558,8 @@ async def discover_characters(
 
 @router.get("/voices")
 def get_voices() -> dict[str, Any]:
-    """MiniMax 系统音色目录（真实可用 ID，前端按推荐旁白/男声/女声分组）。"""
-    voices = [
-        {
-            "voice_id": voice_id,
-            "label": label,
-            "gender": gender,
-            "recommended_for_narrator": voice_id == DEFAULT_VOICE,
-        }
-        for voice_id, label, gender in MINIMAX_VOICES
-    ]
+    """MiniMax 系统音色目录（8 个精选旁白置顶，其后角色男声、角色女声，均带风格元数据）。"""
+    voices = [dict(entry) for entry in MINIMAX_VOICE_CATALOG]
     return {"default_narrator_voice_id": DEFAULT_VOICE, "voices": voices}
 
 

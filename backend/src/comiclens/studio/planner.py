@@ -35,6 +35,8 @@ from .project_store import (
 __all__ = [
     "PlanValidationError",
     "PROMPT_PATH",
+    "EMPTY_ROSTER_HINT",
+    "build_characters_roster",
     "default_prompt_path",
     "generate_editorial_plan",
     "approve_editorial_plan",
@@ -50,6 +52,25 @@ MAX_CLIP_PANELS = 6
 MAX_HOOK_PANELS = 2
 MAX_CLIPS = 4
 MAX_DIMENSIONS = 5
+MAX_ROSTER_SUPPLEMENTS = 12
+EMPTY_ROSTER_HINT = (
+    "（本漫暂未登记角色表，请严格使用语料中出现的真实人名或具体关系身份如‘继母’‘父亲’‘警官’，"
+    "严禁模糊用‘他/她’）"
+)
+_GENERIC_SPEAKERS = frozenset(
+    {
+        "旁白",
+        "解说",
+        "未知",
+        "未知角色",
+        "路人",
+        "群众",
+        "众人",
+        "画外音",
+        "narrator",
+        "unknown",
+    }
+)
 
 
 class PlanValidationError(RuntimeError):
@@ -73,6 +94,77 @@ def resolve_series_title(series_root: str | Path, series_id: str) -> str:
     return series_id
 
 
+def build_characters_roster(series_root: str | Path, source_episodes: Sequence[int]) -> str:
+    """Format the registered character roster plus frequent unregistered speakers.
+
+    Registered entries come from ``corpus/characters.json``; unregistered but
+    frequent speakers are mined from the source episodes' vision manifests so
+    prompts can call characters by name instead of vague pronouns.
+    """
+    root = Path(series_root)
+    registered_lines: list[str] = []
+    registered_keys: set[str] = set()
+    characters_path = root / "corpus" / "characters.json"
+    try:
+        registry = json.loads(characters_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        registry = {}
+    entries = registry.get("characters") if isinstance(registry, dict) else None
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("canonical_name") or "").strip()
+            if not name:
+                continue
+            gender = str(entry.get("gender") or "unknown").strip() or "unknown"
+            aliases = [
+                str(alias).strip()
+                for alias in (entry.get("aliases") or [])
+                if isinstance(alias, str) and str(alias).strip()
+            ]
+            alias_text = "、".join(aliases) if aliases else "无"
+            registered_lines.append(f"- {name}（性别：{gender}；别名：{alias_text}）")
+            registered_keys.add(name.casefold())
+            registered_keys.update(alias.casefold() for alias in aliases)
+
+    counts: dict[str, int] = {}
+    for episode_no in source_episodes:
+        vision_path = (
+            root / "corpus" / "episodes" / f"ep_{int(episode_no):03d}" / "03_vision" / "vision.json"
+        )
+        try:
+            vision = json.loads(vision_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        panels = vision.get("panels") if isinstance(vision, dict) else None
+        if not isinstance(panels, list):
+            continue
+        for panel in panels:
+            if not isinstance(panel, dict):
+                continue
+            dialogues = panel.get("dialogues")
+            if not isinstance(dialogues, list):
+                continue
+            for dialogue in dialogues:
+                if not isinstance(dialogue, dict):
+                    continue
+                speaker = str(dialogue.get("speaker") or "").strip()
+                if not speaker or speaker.casefold() in _GENERIC_SPEAKERS:
+                    continue
+                if speaker.casefold() in registered_keys:
+                    continue
+                counts[speaker] = counts.get(speaker, 0) + 1
+
+    roster_lines = list(registered_lines)
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    for speaker, count in ranked[:MAX_ROSTER_SUPPLEMENTS]:
+        roster_lines.append(f"- {speaker}（语料中出现 {count} 次）")
+    if not roster_lines:
+        return EMPTY_ROSTER_HINT
+    return "\n".join(roster_lines)
+
+
 def _build_prompt(
     *,
     series_title: str,
@@ -80,6 +172,7 @@ def _build_prompt(
     total_valid_panels: int,
     tail_spoiler_keys: Sequence[str],
     planner_digest: str,
+    characters_roster: str = "",
     quote_budget: int | None = None,
     template: str | None = None,
 ) -> str:
@@ -94,6 +187,7 @@ def _build_prompt(
         .replace("{{QUOTE_BUDGET}}", str(budget))
         .replace("{{TAIL_SPOILER_BLACKLIST}}", blacklist)
         .replace("{{PLANNER_DIGEST}}", planner_digest)
+        .replace("{{CHARACTERS_ROSTER}}", characters_roster or EMPTY_ROSTER_HINT)
     )
 
 
@@ -298,6 +392,7 @@ async def generate_editorial_plan(
         total_valid_panels=digest.total_valid_panels,
         tail_spoiler_keys=digest.tail_spoiler_keys,
         planner_digest=digest.text,
+        characters_roster=build_characters_roster(root, project.source_episodes),
         quote_budget=math.floor(digest.total_valid_panels * project.thresholds.max_unique_panel_quote_ratio),
         template=prompt_template,
     )

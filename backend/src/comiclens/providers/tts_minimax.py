@@ -44,6 +44,7 @@ __all__ = [
     "MiniMaxTTS",
     "MINIMAX_VOICES",
     "MINIMAX_VOICE_IDS",
+    "MINIMAX_VOICE_CATALOG",
     "MINIMAX_NARRATOR_VOICE_IDS",
     "MINIMAX_MALE_VOICE_IDS",
     "MINIMAX_FEMALE_VOICE_IDS",
@@ -122,12 +123,17 @@ _LANGUAGE_BOOST_MAP: dict[str, str] = {
 
 #: MiniMax 系统音色清单（全部取自 ``POST /v1/get_voice`` 的 ``system_voice``，
 #: ``voice_id`` 即服务端真实 ID；新增音色前务必先核对存在，否则会触发 2054）。
+#: 元组保持 ``(voice_id, label, gender)`` 三列结构向后兼容；分组与风格元数据
+#: 见 ``MINIMAX_VOICE_CATALOG``。
 MINIMAX_VOICES: tuple[tuple[str, str, str], ...] = (
     ("Chinese (Mandarin)_Radio_Host", "电台男主播", "male"),
     ("Chinese (Mandarin)_Male_Announcer", "播报男声", "male"),
     ("Chinese (Mandarin)_Reliable_Executive", "沉稳高管", "male"),
     ("Chinese (Mandarin)_News_Anchor", "新闻女声", "female"),
     ("Chinese (Mandarin)_Gentle_Senior", "温柔学姐", "female"),
+    ("Chinese (Mandarin)_Sincere_Adult", "真诚青年", "male"),
+    ("Chinese (Mandarin)_Lyrical_Voice", "抒情男声", "male"),
+    ("Chinese (Mandarin)_HK_Flight_Attendant", "港普空姐", "female"),
     ("male-qn-qingse", "青涩青年", "male"),
     ("male-qn-qingse-jingpin", "青涩青年-精品", "male"),
     ("male-qn-jingying", "精英青年", "male"),
@@ -139,21 +145,6 @@ MINIMAX_VOICES: tuple[tuple[str, str, str], ...] = (
     ("Chinese (Mandarin)_Pure-hearted_Boy", "清澈邻家弟弟", "male"),
     ("Chinese (Mandarin)_Unrestrained_Young_Man", "不羁青年", "male"),
     ("Chinese (Mandarin)_Humorous_Elder", "搞笑大爷", "male"),
-    ("female-shaonv", "年轻少女", "female"),
-    ("female-shaonv-jingpin", "少女-精品", "female"),
-    ("female-yujie", "成熟御姐", "female"),
-    ("female-yujie-jingpin", "御姐-精品", "female"),
-    ("female-tianmei", "甜美女声", "female"),
-    ("female-tianmei-jingpin", "甜美-精品", "female"),
-    ("Chinese (Mandarin)_Warm_Girl", "温暖少女", "female"),
-    ("Chinese (Mandarin)_Warm_Bestie", "温暖闺蜜", "female"),
-    ("Chinese (Mandarin)_Mature_Woman", "傲娇御姐", "female"),
-    ("Chinese (Mandarin)_Sweet_Lady", "甜美淑女", "female"),
-    ("Chinese (Mandarin)_Wise_Women", "阅历姐姐", "female"),
-    ("Chinese (Mandarin)_Kind-hearted_Elder", "花甲奶奶", "female"),
-    ("Chinese (Mandarin)_Sincere_Adult", "真诚青年", "male"),
-    ("Chinese (Mandarin)_Lyrical_Voice", "抒情男声", "male"),
-    ("Chinese (Mandarin)_HK_Flight_Attendant", "港普空姐", "female"),
     ("Chinese (Mandarin)_Gentle_Youth", "温润青年", "male"),
     ("Chinese (Mandarin)_Southern_Young_Man", "南方小哥", "male"),
     ("Chinese (Mandarin)_Straightforward_Boy", "率真弟弟", "male"),
@@ -168,6 +159,18 @@ MINIMAX_VOICES: tuple[tuple[str, str, str], ...] = (
     ("clever_boy", "聪明男童", "male"),
     ("cute_boy", "可爱男童", "male"),
     ("cartoon_pig", "卡通猪小琪", "male"),
+    ("female-shaonv", "年轻少女", "female"),
+    ("female-shaonv-jingpin", "少女-精品", "female"),
+    ("female-yujie", "成熟御姐", "female"),
+    ("female-yujie-jingpin", "御姐-精品", "female"),
+    ("female-tianmei", "甜美女声", "female"),
+    ("female-tianmei-jingpin", "甜美-精品", "female"),
+    ("Chinese (Mandarin)_Warm_Girl", "温暖少女", "female"),
+    ("Chinese (Mandarin)_Warm_Bestie", "温暖闺蜜", "female"),
+    ("Chinese (Mandarin)_Mature_Woman", "傲娇御姐", "female"),
+    ("Chinese (Mandarin)_Sweet_Lady", "甜美淑女", "female"),
+    ("Chinese (Mandarin)_Wise_Women", "阅历姐姐", "female"),
+    ("Chinese (Mandarin)_Kind-hearted_Elder", "花甲奶奶", "female"),
     ("Chinese (Mandarin)_Crisp_Girl", "清脆少女", "female"),
     ("Chinese (Mandarin)_Soft_Girl", "软软女孩", "female"),
     ("Chinese (Mandarin)_Cute_Spirit", "憨憨萌兽", "female"),
@@ -183,12 +186,101 @@ MINIMAX_VOICES: tuple[tuple[str, str, str], ...] = (
     ("lovely_girl", "萌萌女童", "female"),
 )
 
-MINIMAX_VOICE_IDS: tuple[str, ...] = tuple(voice[0] for voice in MINIMAX_VOICES)
-MINIMAX_NARRATOR_VOICE_IDS: tuple[str, ...] = tuple(
-    voice[0] for voice in MINIMAX_VOICES if voice[0].startswith("Chinese (Mandarin)_")
+#: 8 个旧项目实测验证的精选说书旁白音色（顺序即置顶顺序）。
+NARRATOR_VOICE_IDS: tuple[str, ...] = tuple(voice[0] for voice in MINIMAX_VOICES[:8])
+
+#: 旁白音色的风格词与适用场景（与 ``NARRATOR_VOICE_IDS`` 一一对应）。
+_NARRATOR_METADATA: dict[str, tuple[str, str]] = {
+    "Chinese (Mandarin)_Radio_Host": ("沉稳叙事", "悬疑/剧情长漫主旁白"),
+    "Chinese (Mandarin)_Male_Announcer": ("磁性有力", "节奏紧凑的解说旁白"),
+    "Chinese (Mandarin)_Reliable_Executive": ("商务稳重", "都市/商战/悬疑旁白"),
+    "Chinese (Mandarin)_News_Anchor": ("清晰利落", "资讯速报型旁白"),
+    "Chinese (Mandarin)_Gentle_Senior": ("温厚叙事", "抒情/回忆段落旁白"),
+    "Chinese (Mandarin)_Sincere_Adult": ("诚恳叙事", "真实讲述/情感旁白"),
+    "Chinese (Mandarin)_Lyrical_Voice": ("磁性抒情", "悬疑/文艺/深情旁白"),
+    "Chinese (Mandarin)_HK_Flight_Attendant": ("特色风趣", "轻松/吐槽向旁白"),
+}
+
+#: 角色音色（含 ``category="male"`` / ``"female"``）的 4 字风格词与适用角色说明。
+_ROLE_VOICE_METADATA: dict[str, tuple[str, str]] = {
+    "male-qn-qingse": ("青涩干净", "校园/初入社会的少年角色"),
+    "male-qn-qingse-jingpin": ("青涩干净", "校园/少年角色的精品版本"),
+    "male-qn-jingying": ("干练精英", "职场精英/理性男主"),
+    "male-qn-jingying-jingpin": ("干练精英", "职场精英角色的精品版本"),
+    "male-qn-badao": ("强势霸道", "霸道总裁/强势男配"),
+    "male-qn-badao-jingpin": ("强势霸道", "霸道角色的精品版本"),
+    "male-qn-daxuesheng": ("阳光学生", "大学生/年轻配角"),
+    "Chinese (Mandarin)_Gentleman": ("温润儒雅", "绅士/成熟男配"),
+    "Chinese (Mandarin)_Pure-hearted_Boy": ("清澈少年", "邻家弟弟/纯真少年"),
+    "Chinese (Mandarin)_Unrestrained_Young_Man": ("不羁放纵", "叛逆青年/浪子角色"),
+    "Chinese (Mandarin)_Humorous_Elder": ("幽默风趣", "搞笑大叔/喜剧配角"),
+    "Chinese (Mandarin)_Gentle_Youth": ("温润青年", "邻家哥哥/温柔男配"),
+    "Chinese (Mandarin)_Southern_Young_Man": ("南方口音", "南方小伙/市井配角"),
+    "Chinese (Mandarin)_Straightforward_Boy": ("率真直爽", "率真弟弟/少年配角"),
+    "Chinese (Mandarin)_Stubborn_Friend": ("嘴硬竹马", "嘴硬好友/傲娇竹马"),
+    "male-qn-daxuesheng-jingpin": ("阳光学生", "大学生角色的精品版本"),
+    "junlang_nanyou": ("俊朗男友", "男友/帅气男主"),
+    "lengdan_xiongzhang": ("冷淡学长", "高冷学长/禁欲系角色"),
+    "chunzhen_xuedi": ("纯真学弟", "学弟/纯真少年"),
+    "badao_shaoye": ("霸道少爷", "豪门少爷/强势男配"),
+    "bingjiao_didi": ("病娇弟弟", "病娇弟弟/偏执少年"),
+    "Robot_Armor": ("机械战甲", "机器人/科幻非人角色"),
+    "clever_boy": ("聪明男童", "机灵男童/儿童角色"),
+    "cute_boy": ("可爱男童", "可爱男童/低龄角色"),
+    "cartoon_pig": ("卡通搞怪", "卡通动物/搞笑配角"),
+    "female-shaonv": ("清甜少女", "校园少女/邻家女孩"),
+    "female-shaonv-jingpin": ("清甜少女", "少女角色的精品版本"),
+    "female-yujie": ("傲娇御姐", "御姐/强势成熟女主"),
+    "female-yujie-jingpin": ("傲娇御姐", "御姐角色的精品版本"),
+    "female-tianmei": ("甜美柔和", "甜美女孩/温柔配角"),
+    "female-tianmei-jingpin": ("甜美柔和", "甜美女声的精品版本"),
+    "Chinese (Mandarin)_Warm_Girl": ("温暖少女", "温暖治愈系少女"),
+    "Chinese (Mandarin)_Warm_Bestie": ("温暖闺蜜", "贴心闺蜜/女性好友"),
+    "Chinese (Mandarin)_Mature_Woman": ("傲娇御姐", "傲娇成熟女性/强势御姐"),
+    "Chinese (Mandarin)_Sweet_Lady": ("甜美淑女", "淑女/温柔女主"),
+    "Chinese (Mandarin)_Wise_Women": ("阅历姐姐", "知性姐姐/阅历丰富女配"),
+    "Chinese (Mandarin)_Kind-hearted_Elder": ("慈祥奶奶", "慈祥长辈/奶奶角色"),
+    "Chinese (Mandarin)_Crisp_Girl": ("清脆少女", "活泼清脆的少女"),
+    "Chinese (Mandarin)_Soft_Girl": ("软糯女孩", "软萌/胆怯女孩"),
+    "Chinese (Mandarin)_Cute_Spirit": ("憨憨萌兽", "萌兽/吉祥物角色"),
+    "Chinese (Mandarin)_Kind-hearted_Antie": ("热心大婶", "热心大婶/市井女配"),
+    "Arrogant_Miss": ("嚣张小姐", "嚣张大小姐/刁蛮女配"),
+    "danya_xuejie": ("淡雅学姐", "文静学姐/知性学姐"),
+    "diadia_xuemei": ("嗲嗲学妹", "娇嗲学妹/撒娇女配"),
+    "qiaopi_mengmei": ("俏皮萌妹", "俏皮萌妹/活泼少女"),
+    "tianxin_xiaoling": ("甜心小玲", "甜心女孩/可爱配角"),
+    "wumei_yujie": ("妩媚御姐", "妩媚御姐/妖娆角色"),
+    "female-chengshu": ("成熟女性", "沉稳成熟女性/母亲角色"),
+    "female-chengshu-jingpin": ("成熟女性", "成熟女声的精品版本"),
+    "lovely_girl": ("萌萌女童", "可爱女童/幼龄角色"),
+}
+
+MINIMAX_VOICE_CATALOG: tuple[dict[str, str], ...] = tuple(
+    {
+        "voice_id": voice_id,
+        "label": label,
+        "gender": gender,
+        "category": "narrator" if voice_id in _NARRATOR_METADATA else gender,
+        "style": (
+            _NARRATOR_METADATA.get(voice_id) or _ROLE_VOICE_METADATA.get(voice_id) or ("", "")
+        )[0],
+        "recommended_for": (
+            _NARRATOR_METADATA.get(voice_id) or _ROLE_VOICE_METADATA.get(voice_id) or ("", "")
+        )[1],
+        "recommended_for_narrator": voice_id in _NARRATOR_METADATA,
+    }
+    for voice_id, label, gender in MINIMAX_VOICES
 )
-MINIMAX_MALE_VOICE_IDS: tuple[str, ...] = tuple(voice[0] for voice in MINIMAX_VOICES if voice[2] == "male")
-MINIMAX_FEMALE_VOICE_IDS: tuple[str, ...] = tuple(voice[0] for voice in MINIMAX_VOICES if voice[2] == "female")
+
+MINIMAX_VOICE_IDS: tuple[str, ...] = tuple(voice[0] for voice in MINIMAX_VOICES)
+MINIMAX_NARRATOR_VOICE_IDS: tuple[str, ...] = NARRATOR_VOICE_IDS
+# 角色自动路由只分配非旁白的男/女角色音色池，避免撞到旁白主声。
+MINIMAX_MALE_VOICE_IDS: tuple[str, ...] = tuple(
+    entry["voice_id"] for entry in MINIMAX_VOICE_CATALOG if entry["category"] == "male"
+)
+MINIMAX_FEMALE_VOICE_IDS: tuple[str, ...] = tuple(
+    entry["voice_id"] for entry in MINIMAX_VOICE_CATALOG if entry["category"] == "female"
+)
 
 
 def _fatal_message(code: int, message: str, voice: str) -> str:

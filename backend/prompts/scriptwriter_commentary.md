@@ -15,6 +15,9 @@
 
 ### 语料与分镜详情
 
+### 本漫核心人物花名册（口播必须直呼标准人名）
+{{CHARACTERS_ROSTER}}
+
 - 来源话次：{{SOURCE_EPISODES}}
 - 总有效格数：{{TOTAL_VALID_PANELS}}
 - 原画去重引用上限：最多引用 {{QUOTE_BUDGET}} 个分镜
@@ -40,6 +43,7 @@
 7. **情绪与音效**：`emotion` 只能取 `neutral` / `happy` / `sad` / `angry` / `fearful` / `disgusted` / `surprised` / `fluent`；`sound_effect` 只能取 `""` / `spacious_echo` / `auditorium_echo` / `lofi_telephone` / `robotic`；`speed` 在 0.5–2.0 之间。
 8. **字数与拍数**：全片旁白+对白字幕合计 1400–1800 个汉字，拆成 25–45 拍；`narration_text` 每拍 2–160 字符（建议 30–80 字），`tts_text` 每拍 2–240 字符。
 9. `estimated_duration_ms` 是粗略估时，可留空由后端按字数与停顿确定性估算；不需要逐拍精确填写。
+10. **听觉优先与实名解说铁律**：本片是听觉优先的漫评视频，观众可能不盯画面，因此 `narration_text` 与 `tts_text` **禁止大面积使用模糊的「他 / 她 / 男主 / 女主」**；每切换新段落（`section_id`）、每从 `clip_dialogue` 切回 `commentary`、或同一拍涉及 2 位以上人物时，**必须直呼角色姓名**；未命名配角统一用明确身份词（如“继母”“恩慧的父亲”“吃年糕的男孩”），绝不裸用“他/她”；严禁出现连续两个以上指代不同人物的「他/她」。
 
 ## 输出格式
 

@@ -30,7 +30,7 @@ from ..core.schemas import (
 from ..providers.llm_base import ChatMessage, LLMTruncatedError, parse_json_response
 from .compliance import ComplianceGuard
 from .corpus_digest import build_scriptwriter_context
-from .planner import resolve_series_title
+from .planner import build_characters_roster, resolve_series_title
 from .project_store import (
     compute_script_content_hash,
     load_editorial_plan,
@@ -122,6 +122,7 @@ def _build_prompt(
     quote_budget: int,
     tail_spoiler_keys: Sequence[str],
     scriptwriter_context: str,
+    characters_roster: str = "",
     template: str | None = None,
 ) -> str:
     text = template if template is not None else default_prompt_path().read_text(encoding="utf-8")
@@ -137,6 +138,7 @@ def _build_prompt(
         "{{QUOTE_BUDGET}}": str(quote_budget),
         "{{TAIL_SPOILER_BLACKLIST}}": blacklist,
         "{{SCRIPTWRITER_CONTEXT}}": scriptwriter_context,
+        "{{CHARACTERS_ROSTER}}": characters_roster,
     }
     for marker, value in replacements.items():
         text = text.replace(marker, value)
@@ -351,6 +353,7 @@ async def generate_script(
         quote_budget=math.floor(len(valid_panels) * project.thresholds.max_unique_panel_quote_ratio),
         tail_spoiler_keys=context.tail_spoiler_keys,
         scriptwriter_context=context.text,
+        characters_roster=build_characters_roster(root, project.source_episodes),
         template=prompt_template,
     )
     response = await client.chat(

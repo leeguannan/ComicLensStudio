@@ -11,6 +11,9 @@
 - 末话结局禁区 `panel_key` 黑名单（严格禁止在计划任何字段中引用）：
 {{TAIL_SPOILER_BLACKLIST}}
 
+### 本漫核心人物花名册（正文与标题必须优先直呼下列标准人名）
+{{CHARACTERS_ROSTER}}
+
 ### 跨话语料摘要（每格一行；`[禁止引用-结局禁区]` 标记的格子绝对不可引用）
 {{PLANNER_DIGEST}}
 
@@ -22,6 +25,17 @@
 4. `highlight_clips`：策划 2–3 个名场面高光切片。每个切片必须包含 `clip_id`、`title`、`start_panel_key`、`end_panel_key`、`panel_keys`（硬限 1–6 格）、`explosion_reason`、`suggested_bgm_mood`（tension/action/emotional/epic）。切片首尾格必须与 `panel_keys` 的首尾一致。
 5. `analysis_dimensions`：给出 3 个深度拆解维度（人设反差/伏笔回收/叙事结构/现实隐喻等），每个包含 `dim_id`、`heading`、`thesis` 和 1–2 个 `evidence_panel_keys` 用于批注放大或跨话对比。
 6. `omitted_plot_notes`：主动列出你计划砍掉的注水桥段（字符串列表）。
+
+## 人名明确与禁泛代词规范（极重要）
+
+1. **标题与小标题严禁孤立代词**：`title_candidates`、`highlight_clips[].title`、`analysis_dimensions[].heading` **禁止用孤立的「他 / 她 / 男主 / 女主」做主语或宾语**，必须直呼角色实名（如「道振」「恩慧」「朴敏赫」）或明确身份称谓（如「继母」「恩慧父亲」「小男孩」）。
+2. **正反例硬约束**：
+   - ❌ 禁止：「他满脸血还在道歉」「他宠溺微笑的那孩子，父亲正是他要杀的人」「她的冷淡不是拒绝，是最笨的保护」
+   - ✅ 正确：「道振满脸血还在鞠躬道歉」「道振宠溺微笑的小男孩，父亲正是他名单上要杀的朴敏赫」「恩慧的冷淡不是拒绝，是她能想到的最笨的保护」
+3. **正文严禁同性代词撞车与滥用「男主/女主」**：
+   - `core_thesis`、`opening_hook`、`explosion_reason`、`analysis_dimensions[].thesis` 每段首句必须直呼具体人名；
+   - 只要同一句或相邻两句涉及 2 位及以上人物（尤其是同性别人物），必须直呼姓名或具体身份，严禁连续使用「他……他……」「她……他……」让读者猜指代；
+   - 禁止全文反复用生硬的「男主 / 女主」代替已有名字的角色（仅允许在 `core_thesis` 首次介绍角色定位时写一次“女主恩慧 / 男主道振”，此后一律直呼“恩慧 / 道振”）。
 
 ## 字数控制
 

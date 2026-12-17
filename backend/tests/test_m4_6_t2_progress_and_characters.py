@@ -29,6 +29,8 @@ from comiclens.providers.llm_base import ChatMessage, LLMResponse
 from comiclens.providers.tts_base import TTSResult
 from comiclens.providers.tts_minimax import (
     DEFAULT_VOICE,
+    MINIMAX_NARRATOR_VOICE_IDS,
+    MINIMAX_VOICE_IDS,
     MINIMAX_VOICES,
     wav_duration_ms,
 )
@@ -575,7 +577,11 @@ def test_voices_catalog_matches_minimax_voices_exactly(tmp_path: Path) -> None:
     voices = data["voices"]
     assert len(voices) == len(MINIMAX_VOICES)
     assert [(v["voice_id"], v["label"], v["gender"]) for v in voices] == list(MINIMAX_VOICES)
-    assert [v["voice_id"] for v in voices if v["recommended_for_narrator"]] == [DEFAULT_VOICE]
+    assert [v["voice_id"] for v in voices if v["recommended_for_narrator"]] == list(
+        MINIMAX_NARRATOR_VOICE_IDS
+    )
+    assert [v["voice_id"] for v in voices[:8]] == list(MINIMAX_NARRATOR_VOICE_IDS)
+    assert all(v["voice_id"] in MINIMAX_VOICE_IDS for v in voices)
     assert len({v["voice_id"] for v in voices}) == len(voices)
 
 

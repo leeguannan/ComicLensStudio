@@ -622,7 +622,7 @@ async def extract_episode_vision(
         batches_done += 1
         _notify(
             "tall_panel",
-            stats.cache_hits + batches_done,
+            len(records),
             batch_index=batches_done,
             total_batches=total_batches,
         )
@@ -658,7 +658,7 @@ async def extract_episode_vision(
             batches_done += 1
             _notify(
                 "vlm_batch",
-                stats.cache_hits + batches_done,
+                len(records),
                 batch_index=batches_done,
                 total_batches=total_batches,
             )
@@ -751,7 +751,7 @@ async def extract_episode_vision(
         batches_done += 1
         _notify(
             "vlm_batch",
-            stats.cache_hits + batches_done,
+            len(records),
             batch_index=batches_done,
             total_batches=total_batches,
         )
